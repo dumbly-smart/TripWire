@@ -175,3 +175,10 @@ orphans (50.70%): 578 outside tool-call windows and 144 unrelated to the
 logged tool processes. These results are not pooled with the 34-task corpus.
 They show that adding explicit instructions elicited tool calls, while command
 accuracy remains a model limitation. See `docs/notes/phase3.md`.
+
+The agent prompt was also tested with an added instruction to retry after tool
+errors. In a six-run, one-seed probe, that variant generated no tool calls; the
+retry sentence was removed. This single probe suggests the extra instruction
+may confuse or destabilize this tiny model, but does not establish a general
+cause. The current action-focused prompt remains. The full suite passed 196
+unit tests after reverting the unsuccessful variant.

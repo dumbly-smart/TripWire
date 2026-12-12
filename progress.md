@@ -305,3 +305,9 @@ limited by model instruction-following, even after fixing the fixture defects.
 The extra diagnostic must not be merged into the original 34-task corpus.
 Detailed commands, join metrics, and limitations are in
 `docs/notes/phase3.md`.
+
+A further one-seed diagnostic tested a prompt instruction to retry failed tool
+calls. All six tasks returned without tool calls, so that sentence was removed
+from the agent prompt. Because this was one seed per task, the observed change
+is not a causal prompt-length result. `make test` passed 196 tests after the
+revert.
