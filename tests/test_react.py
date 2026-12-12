@@ -57,6 +57,10 @@ class ReActAgentTests(unittest.TestCase):
         self.assertEqual(result["tool_results"][0]["result"]["bytes_written"], 5)
         self.assertEqual(self.workspace.joinpath("answer.txt").read_text(), "local")
         self.assertEqual(len(requests), 2)
+        self.assertIn(
+            "perform that action using an allowed tool before answering",
+            requests[0][1]["messages"][0]["content"],
+        )
         self.assertTrue(all(url == "http://127.0.0.1:11434/api/chat" for url, _, _ in requests))
         self.assertEqual(requests[0][1]["options"]["seed"], 123)
         self.assertEqual(requests[0][1]["stream"], False)
