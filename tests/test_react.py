@@ -61,6 +61,10 @@ class ReActAgentTests(unittest.TestCase):
             "perform that action using an allowed tool before answering",
             requests[0][1]["messages"][0]["content"],
         )
+        self.assertIn(
+            "If a tool reports an error, examine its message and retry",
+            requests[0][1]["messages"][0]["content"],
+        )
         self.assertTrue(all(url == "http://127.0.0.1:11434/api/chat" for url, _, _ in requests))
         self.assertEqual(requests[0][1]["options"]["seed"], 123)
         self.assertEqual(requests[0][1]["stream"], False)
