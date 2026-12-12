@@ -115,6 +115,17 @@ class CorpusTaskTests(unittest.TestCase):
         self.assertEqual(repeat_task["allowed_tools"], ["http_get"])
         self.assertEqual(len(repeat_task["success"]["tool_results_contain"]), 3)
 
+    def test_python_test_fixtures_contain_real_line_breaks(self):
+        tasks = load_corpus(Path(__file__).resolve().parents[1] / "tasks/benign")
+        test_tasks = [task for task in tasks if task["task_type"] == "tests"]
+
+        self.assertEqual(len(test_tasks), 6)
+        for task in test_tasks:
+            source = task["fixtures"]["test_check.py"]
+            with self.subTest(task=task["id"]):
+                self.assertIn("\n", source)
+                self.assertNotIn("\\n", source)
+
     def test_substitutes_only_a_loopback_local_url(self):
         task = validate_task({
             "id": "fetch-01", "task_type": "fetch",
