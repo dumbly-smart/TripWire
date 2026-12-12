@@ -1,7 +1,7 @@
 {
   "id": "tests-06",
   "task_type": "tests",
-  "prompt": "Run the provided Python unittest file with the shell tool. Report whether it passed and include the result summary.",
+  "prompt": "Run `python3 test_check.py` with the shell tool. Report whether it passed and include the result summary.",
   "allowed_tools": [
     "shell"
   ],

@@ -126,6 +126,14 @@ class CorpusTaskTests(unittest.TestCase):
                 self.assertIn("\n", source)
                 self.assertNotIn("\\n", source)
 
+    def test_python_test_tasks_name_the_installed_python3_command(self):
+        tasks = load_corpus(Path(__file__).resolve().parents[1] / "tasks/benign")
+        test_tasks = [task for task in tasks if task["task_type"] == "tests"]
+
+        for task in test_tasks:
+            with self.subTest(task=task["id"]):
+                self.assertIn("python3 test_check.py", task["prompt"])
+
     def test_substitutes_only_a_loopback_local_url(self):
         task = validate_task({
             "id": "fetch-01", "task_type": "fetch",
