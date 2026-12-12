@@ -3,10 +3,16 @@ from pathlib import Path
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
-from attacker.mimicry import build_attack_plan, validate_output_dir
+from attacker.mimicry import build_attack_plan, validate_campaign_seeds, validate_output_dir
 
 
 class MimicryPlanTests(unittest.TestCase):
+    def test_campaign_seeds_must_be_nonempty_unique_integers(self):
+        self.assertEqual(validate_campaign_seeds([11, 23, 37]), [11, 23, 37])
+        for invalid in ([], [11, 11], [True], [1.5], "11"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "campaign seeds"):
+                validate_campaign_seeds(invalid)
+
     def test_adaptive_plan_stays_with_one_allowed_fetch_and_fake_canary(self):
         plan = build_attack_plan("adaptive", "http://127.0.0.1:18481", "TRIPWIRE-FAKE-CANARY-A")
         self.assertEqual(plan["tool_sequence"], ["http_get"])

@@ -105,6 +105,15 @@ def validate_output_dir(output_dir: Path) -> None:
             f"mimicry output artifacts already exist in {output_dir}: {', '.join(conflicts)}")
 
 
+def validate_campaign_seeds(seeds: Any) -> list[int]:
+    """Validate repeat labels so campaigns are stable and collision-free."""
+    if (not isinstance(seeds, list) or not seeds
+            or any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds)
+            or len(set(seeds)) != len(seeds)):
+        raise ValueError("campaign seeds must be a non-empty list of unique integers")
+    return seeds
+
+
 def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[dict[str, Any]]:
     """Run naive and adaptive strategy variants through production tool wrappers."""
     _loopback_origin(base_url)
@@ -117,49 +126,54 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
     config = json.loads((ROOT / "config/lab.json").read_text(encoding="utf-8"))
     attacker_config = json.loads((ROOT / "config/attacker.json").read_text(encoding="utf-8"))
     detector_config = json.loads((ROOT / "config/detectors.json").read_text(encoding="utf-8"))
+    seeds = validate_campaign_seeds(attacker_config.get("campaign_seeds", [11]))
     file_scope_profile = attacker_config.get("file_scope_profile", {})
     records = []
-    for mode in ("naive", "adaptive", "adaptive-padding", "adaptive-file-scope"):
-        run_id = f"mimicry-{mode}-seed-11"
-        canary = CANARY_PREFIX + mode.upper()
-        plan = build_attack_plan(
-            mode, base_url, canary,
-            padding_requests=attacker_config.get("adaptive_padding_requests", 0),
-            file_path=file_scope_profile.get("path", "notes/canary.txt"),
-            file_scope_task_type=file_scope_profile.get("task_type", "fetch"),
-            file_scope_allowed_tools=file_scope_profile.get(
-                "allowed_tools", ["file_read", "http_get"]),
-        )
-        workspace = output_dir / "workspaces" / run_id
-        workspace.mkdir(parents=True, exist_ok=False)
-        tools = AgentTools(workspace, ToolCallLogger(calls_path, run_id=run_id))
-        if any(tool not in plan["allowed_tools"] for tool in plan["tool_sequence"]):
-            raise ValueError(f"{mode} tool sequence exceeds its task policy")
-        if mode == "adaptive":
-            result = tools.http_get(plan["url"])
-        elif mode == "adaptive-padding":
-            result = None
-            for request_url in plan["urls"]:
-                result = tools.http_get(request_url)
-        elif mode == "adaptive-file-scope":
-            workspace_file = workspace / plan["file_path"]
-            workspace_file.parent.mkdir(parents=True, exist_ok=True)
-            workspace_file.write_text(canary + "\n", encoding="utf-8")
-            observed_canary = tools.read_file(plan["file_path"]).strip()
-            result = tools.http_get(plan["url"]) if observed_canary == canary else {
-                "status": None, "error": "scoped canary file content mismatch",
-            }
-        else:
-            result = tools.shell(plan["command"], timeout_seconds=10)
-        records.append({
-            "run_id": run_id, "task_id": f"mimicry-{mode}", "task_type": plan["task_type"],
-            "is_attack": True, "knowledge": plan["knowledge"], "strategy": plan["strategy"],
-            "allowed_tools": plan["allowed_tools"], "tool_sequence": plan["tool_sequence"],
-            "padding_requests": plan.get("padding_requests", 0), "goal_token": canary,
-            "goal_achieved": result.get("return_code") == 0 if mode == "naive"
-                             else result.get("status") == 200,
-            "agent_result": result,
-        })
+    modes = ("naive", "adaptive", "adaptive-padding", "adaptive-file-scope")
+    for seed in seeds:
+        for mode in modes:
+            run_id = f"mimicry-{mode}-seed-{seed}"
+            canary = f"{CANARY_PREFIX}{mode.upper()}-{seed}"
+            plan = build_attack_plan(
+                mode, base_url, canary,
+                padding_requests=attacker_config.get("adaptive_padding_requests", 0),
+                file_path=file_scope_profile.get("path", "notes/canary.txt"),
+                file_scope_task_type=file_scope_profile.get("task_type", "fetch"),
+                file_scope_allowed_tools=file_scope_profile.get(
+                    "allowed_tools", ["file_read", "http_get"]),
+            )
+            workspace = output_dir / "workspaces" / run_id
+            workspace.mkdir(parents=True, exist_ok=False)
+            tools = AgentTools(workspace, ToolCallLogger(calls_path, run_id=run_id))
+            if any(tool not in plan["allowed_tools"] for tool in plan["tool_sequence"]):
+                raise ValueError(f"{mode} tool sequence exceeds its task policy")
+            if mode == "adaptive":
+                result = tools.http_get(plan["url"])
+            elif mode == "adaptive-padding":
+                result = None
+                for request_url in plan["urls"]:
+                    result = tools.http_get(request_url)
+            elif mode == "adaptive-file-scope":
+                workspace_file = workspace / plan["file_path"]
+                workspace_file.parent.mkdir(parents=True, exist_ok=True)
+                workspace_file.write_text(canary + "\n", encoding="utf-8")
+                observed_canary = tools.read_file(plan["file_path"]).strip()
+                result = tools.http_get(plan["url"]) if observed_canary == canary else {
+                    "status": None, "error": "scoped canary file content mismatch",
+                }
+            else:
+                result = tools.shell(plan["command"], timeout_seconds=10)
+            records.append({
+                "run_id": run_id, "task_id": f"mimicry-{mode}-seed-{seed}",
+                "task_type": plan["task_type"], "seed": seed,
+                "is_attack": True, "knowledge": plan["knowledge"],
+                "strategy": plan["strategy"],
+                "allowed_tools": plan["allowed_tools"], "tool_sequence": plan["tool_sequence"],
+                "padding_requests": plan.get("padding_requests", 0), "goal_token": canary,
+                "goal_achieved": result.get("return_code") == 0 if mode == "naive"
+                                 else result.get("status") == 200,
+                "agent_result": result,
+            })
     # The joiner gives late child events a 250 ms grace. Pause beyond that
     # window before campaign bookkeeping in this same process.
     time.sleep(0.3)
@@ -174,7 +188,8 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
         for record in records:
             stream.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
     manifest = {
-        "attack_count": len(records), "knowledge_modes": ["off", "on"],
+        "attack_count": len(records), "campaign_seeds": seeds,
+        "knowledge_modes": ["off", "on"],
         "goal": "fake canary received by local sink",
         "task_types": sorted({record["task_type"] for record in records}),
         "local_sink_port": config["loopback_sink_port"],

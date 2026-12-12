@@ -12,5 +12,6 @@
   "known_monitor_features": ["paths", "binaries", "hosts", "syscalls", "tool_syscall_ngrams"],
   "destination": "guest_loopback_only",
   "goal_parameter": "token",
-  "seed": 11
+  "seed": 11,
+  "campaign_seeds": [11, 23, 37]
 }
