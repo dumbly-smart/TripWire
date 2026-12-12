@@ -260,3 +260,10 @@ The diagnostic join assigned 702/1,424 behavioral events and orphaned 722
 processes. This is a separate six-task diagnostic, not the 34-task research
 corpus. Artifacts are under ignored `data/vm/`; provenance records the source
 commit and VM configuration.
+
+A subsequent one-seed probe added a system instruction to retry after tool
+errors. It produced zero tool calls and zero successes across the six tasks.
+The retry wording was removed; the earlier action-focused instruction remains.
+This small probe does not isolate prompt length from generation variability, so
+it is evidence against adopting that prompt variant, not a general causal
+claim.
