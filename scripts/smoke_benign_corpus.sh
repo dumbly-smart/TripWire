@@ -96,14 +96,15 @@ if ! grep -q '^tripwire: attached ' "$run_dir/loader.log"; then
     exit 1
 fi
 
-# Only the agent runner is moved into this cgroup. Ollama and the loopback sink
-# remain separate services, so their own startup/file activity is not attributed.
-printf '%s\n' "$$" > "$cgroup_path/cgroup.procs"
+# Move only the corpus runner into the measured cgroup. The supervising shell,
+# tracer and sink stay outside it; Ollama is a separate service as well.
 set +e
-runuser -u tripwire-agent -- python3 -m eval.run_benign --task-dir "$task_dir" \
-    --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
-    --model-config "$model_config" --seeds "${seeds[@]}" \
-    2>&1 | tee /dev/ttyS0 >"$run_dir/runner.log"
+(
+    printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
+    exec runuser -u tripwire-agent -- python3 -m eval.run_benign --task-dir "$task_dir" \
+        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
+        --model-config "$model_config" --seeds "${seeds[@]}"
+) 2>&1 | tee /dev/ttyS0 >"$run_dir/runner.log"
 pipeline_status=("${PIPESTATUS[@]}")
 run_status=${pipeline_status[0]}
 if (( pipeline_status[1] != 0 && run_status == 0 )); then

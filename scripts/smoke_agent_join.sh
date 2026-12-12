@@ -98,11 +98,12 @@ if ! grep -q '^tripwire: attached ' "$run_dir/loader.log"; then
     exit 1
 fi
 
-# Moving this parent shell causes all task runner and tool subprocesses to
-# inherit the same cgroup ID, so cgroup filtering includes the complete tree.
-printf '%s\n' "$$" > "$cgroup_path/cgroup.procs"
-CGROUP_PATH="$cgroup_path" SINK_URL="http://127.0.0.1:$sink_port" \
-RUN_DIR="$run_dir" REPO_DIR="$repo_dir" bash -c '
+# Move only the task driver into the measured cgroup. The supervising shell
+# stays outside it so trace setup and teardown do not look like agent actions.
+(
+    printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
+    exec env CGROUP_PATH="$cgroup_path" SINK_URL="http://127.0.0.1:$sink_port" \
+        RUN_DIR="$run_dir" REPO_DIR="$repo_dir" bash -c '
     set -euo pipefail
     python3 - "$RUN_DIR" "$REPO_DIR/tasks/phase2_tasks.json" "$SINK_URL" <<"PY"
 import json
@@ -137,7 +138,8 @@ for task in tasks:
             raise SystemExit(f"{task_id}: HTTP status was not 200")
 print(f"task_success_count={len(tasks)}")
 PY
-'
+    '
+)
 
 sleep 1
 kill -INT "$tracer_pid"

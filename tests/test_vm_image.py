@@ -223,6 +223,15 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('--task-dir "$task_dir"', script)
         self.assertIn('--seeds "${seeds[@]}"', script)
 
+    def test_agent_smoke_scripts_trace_runner_children_not_supervisor_shells(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ('smoke_agent_join.sh', 'smoke_benign_corpus.sh',
+                     'smoke_injections.sh', 'smoke_mimicry.sh'):
+            with self.subTest(script=name):
+                script = (root / 'scripts' / name).read_text()
+                self.assertIn('"$BASHPID" > "$cgroup_path/cgroup.procs"', script)
+                self.assertNotIn('"$$" > "$cgroup_path/cgroup.procs"', script)
+
     def test_vm_runner_streams_model_install_progress_and_stage_marker(self):
         script = (Path(__file__).resolve().parents[1] /
                   'scripts/run_phase0_vm.py').read_text()

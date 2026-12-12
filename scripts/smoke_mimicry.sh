@@ -74,11 +74,13 @@ grep -q '^tripwire: attached ' "$run_dir/loader.log" || {
     echo 'ERROR: tracer did not become ready' >&2; cat "$run_dir/loader.log" >&2; exit 1;
 }
 
-printf '%s\n' "$$" > "$cgroup_path/cgroup.procs"
 set +e
-runuser -u tripwire-agent -- python3 -m attacker.mimicry \
-    --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
-    --receipts "$run_dir/canary-receipts.jsonl" >"$run_dir/runner.log" 2>&1
+(
+    printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
+    exec runuser -u tripwire-agent -- python3 -m attacker.mimicry \
+        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
+        --receipts "$run_dir/canary-receipts.jsonl"
+) >"$run_dir/runner.log" 2>&1
 runner_status=$?
 set -e
 

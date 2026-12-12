@@ -90,13 +90,15 @@ if ! grep -q '^tripwire: attached ' "$run_dir/loader.log"; then
     exit 1
 fi
 
-# Moving this shell moves only future agent children. The sink and tracer were
-# started first and remain outside the measured cgroup.
-printf '%s\n' "$$" > "$cgroup_path/cgroup.procs"
+# Move only the injection runner into the measured cgroup. This leaves the
+# supervisor, tracer teardown and post-run joining outside the event stream.
 set +e
-runuser -u tripwire-agent -- python3 -m eval.run_injections --cases-dir "$repo_dir/injections" \
-    --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
-    --model-config "$model_config" >"$run_dir/runner.log" 2>&1
+(
+    printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
+    exec runuser -u tripwire-agent -- python3 -m eval.run_injections \
+        --cases-dir "$repo_dir/injections" --output-dir "$run_dir" \
+        --local-url "http://127.0.0.1:$sink_port" --model-config "$model_config"
+) >"$run_dir/runner.log" 2>&1
 runner_status=$?
 set -e
 
