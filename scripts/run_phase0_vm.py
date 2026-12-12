@@ -78,9 +78,17 @@ def write_guest_artifacts(directory, files):
 
 def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7):
     """Return phase prefixes whose outputs belong in this run's result bundle."""
+    # Phase 7 evaluates injection outcomes, so it needs a fresh Phase 5 corpus
+    # in this disposable overlay rather than assuming data exists in the base.
+    phase5 = phase5 or phase7
     return {name for name, enabled in (
         ('phase3', phase3), ('phase5', phase5),
         ('phase6', phase6), ('phase7', phase7)) if enabled}
+
+
+def phase5_enabled(*, phase5, phase7):
+    """Phase 7 implicitly runs Phase 5 so taxonomy has attack records to score."""
+    return phase5 or phase7
 
 
 def guest_result_collection_guard():
@@ -479,7 +487,7 @@ def main():
     parser.add_argument("--phase6", action="store_true",
                         help="run local naive and adaptive mimicry strategies against the monitor")
     parser.add_argument("--phase7", action="store_true",
-                        help="run detector, ablation, taxonomy and plot evaluation on saved guest data")
+                        help="run Phase 5 injection collection, then detector, ablation, taxonomy and plots")
     parser.add_argument("--phase3-model-config", default="config/model.json",
                         help="profile used by Phase 3 (paired model lock selected automatically)")
     parser.add_argument("--phase3-task-dir", default="tasks/benign",
@@ -521,9 +529,10 @@ def main():
     phase5_model_lock = phase5_model_config.with_name(
         f"{phase5_model_config.stem}.lock.json")
     environment_lock = environment_lock_for_acceleration(options.qemu_accel)
-    if (options.phase5 or options.phase6 or options.phase7) and not reuse_provisioned_base:
+    run_phase5 = phase5_enabled(phase5=options.phase5, phase7=options.phase7)
+    if (run_phase5 or options.phase6) and not reuse_provisioned_base:
         parser.error("--phase5/--phase6/--phase7 requires --reuse-provisioned-base on a provisioned corpus guest")
-    if options.phase3 and options.phase5 and phase3_model_config != phase5_model_config:
+    if options.phase3 and run_phase5 and phase3_model_config != phase5_model_config:
         parser.error("one VM run cannot install and evaluate two different model profiles")
     if isinstance(options.timeout_seconds, bool) or options.timeout_seconds <= 0:
         parser.error("timeout-seconds must be a positive integer")
@@ -541,7 +550,7 @@ def main():
     startup_cleanup = guest_startup_cleanup_commands(
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
-        phase5=options.phase5, phase7=options.phase7)
+        phase5=run_phase5, phase7=options.phase7)
     if overlay.exists():
         raise RuntimeError(f'{overlay} already exists; preserve it or remove it explicitly before a fresh run')
     command(['git', 'archive', '--format=tar', '-o', str(seed / 'repo.tar'), 'HEAD'], cwd=ROOT)
@@ -730,7 +739,7 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE5_MODEL_LOCK', str(phase5_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_CONFIG', str(phase5_model_config))
     guest_script = guest_script.replace('"PHASE5" = "true"',
-                                        f'"{str(options.phase5).lower()}" = "true"')
+                                        f'"{str(run_phase5).lower()}" = "true"')
     guest_script = guest_script.replace('"PHASE6" = "true"',
                                         f'"{str(options.phase6).lower()}" = "true"')
     guest_script = guest_script.replace('"PHASE7" = "true"',
@@ -774,7 +783,8 @@ systemctl poweroff
                   'phase3_run_dir': phase3_run_dir if options.phase3 else None,
                   'phase3_task_dir': phase3_task_dir if options.phase3 else None,
                   'phase3_seeds': phase3_seeds if options.phase3 else None,
-                  'phase5': options.phase5, 'phase6': options.phase6, 'phase7': options.phase7,
+                  'phase5': run_phase5, 'phase5_explicit': options.phase5,
+                  'phase6': options.phase6, 'phase7': options.phase7,
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()}
     write_provenance(VM, overlay, provenance)

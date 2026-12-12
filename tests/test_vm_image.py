@@ -188,6 +188,14 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(vm.active_guest_artifact_phases(
             phase3=False, phase5=True, phase6=True, phase7=False),
             {'phase5', 'phase6'})
+        self.assertEqual(vm.active_guest_artifact_phases(
+            phase3=False, phase5=False, phase6=False, phase7=True),
+            {'phase5', 'phase7'})
+
+    def test_phase7_implicitly_runs_injection_collection_prerequisite(self):
+        self.assertTrue(vm.phase5_enabled(phase5=False, phase7=True))
+        self.assertTrue(vm.phase5_enabled(phase5=True, phase7=False))
+        self.assertFalse(vm.phase5_enabled(phase5=False, phase7=False))
 
     def test_guest_result_collector_skips_inactive_phase_files_before_reading(self):
         script = vm.guest_result_collection_guard()
