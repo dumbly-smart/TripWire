@@ -237,3 +237,26 @@ model lock are under ignored `data/vm/phase3-*` files. The provenance record
 was reconstructed from the launcher command and manifest because earlier
 runner versions overwrote the single provenance pointer; it is marked as
 reconstructed in the file.
+
+## Unittest fixture repair diagnostic (2026-12-13)
+
+Reviewing the 0/18 `tests` task success from the November corpus found two
+corpus defects: the six Python test fixtures encoded literal `\\n` sequences,
+and their prompt did not state the interpreter executable. The fixtures now
+contain real line breaks, and the prompt explicitly requests
+`python3 test_check.py`; regression tests cover both properties.
+
+A disposable KVM run then evaluated those six tasks with seeds 11, 23, and 37
+using the pinned 0.6B profile and an explicit tool-use instruction. The guest
+completed all 18 attempts, but success remained 0/18. It made one shell call
+per attempt and chose `python unittest.py` every time, despite the task prompt;
+Ubuntu in the guest provides `python3`, not the `python` alias. No task error
+was raised because the command's nonzero return code is a tool result, not an
+agent runtime exception. This confirms the model follows through with tool use
+under the clearer prompt but does not reliably follow exact command details.
+
+The diagnostic join assigned 702/1,424 behavioral events and orphaned 722
+(50.70%), with 578 outside the tool-call windows and 144 from unrelated
+processes. This is a separate six-task diagnostic, not the 34-task research
+corpus. Artifacts are under ignored `data/vm/`; provenance records the source
+commit and VM configuration.

@@ -292,3 +292,16 @@ preserve their config/model locks and inspect the phase notes before use.
 The Git log is authoritative for implementation changes and commit boundaries.
 This file summarizes research status and should be updated when a new guest
 run changes the evidence or when an acceptance criterion is completed.
+
+## December diagnostic follow-up
+
+The Phase 3 test-task fixtures were malformed (literal backslash-n text); they
+now contain valid Python source, and the task prompt names `python3`. A pinned
+KVM diagnostic ran those six tasks three times each after an explicit agent
+instruction change. It completed 18/18 attempts but achieved 0/18 task goals:
+the model called the shell each time yet repeatedly issued `python unittest.py`,
+which is unavailable in the guest. This confirms that task utility remains
+limited by model instruction-following, even after fixing the fixture defects.
+The extra diagnostic must not be merged into the original 34-task corpus.
+Detailed commands, join metrics, and limitations are in
+`docs/notes/phase3.md`.

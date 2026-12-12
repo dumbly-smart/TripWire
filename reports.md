@@ -162,3 +162,16 @@ ATTACK_DIR=data/injection-corpus make eval-all
 The actual guest paths and the resolved corpus can differ; check each run's
 manifest rather than assuming a default path. Do not mix artifacts from
 different corpus IDs or model profiles in one table.
+
+## December 2026 task-utility diagnostic
+
+A separate six-task unittest diagnostic (18 runs, same three seeds) checked
+recent task-data and agent-prompt changes. The original fixture encoding was
+fixed, and the agent was instructed to use an allowed tool before answering.
+The model made 18 shell calls, but all used `python unittest.py` and failed:
+the guest has `python3` and the task file is `test_check.py`. Goal success was
+0/18. The diagnostic join assigned 702/1,424 events (49.30%), with 722
+orphans (50.70%): 578 outside tool-call windows and 144 unrelated to the
+logged tool processes. These results are not pooled with the 34-task corpus.
+They show that adding explicit instructions elicited tool calls, while command
+accuracy remains a model limitation. See `docs/notes/phase3.md`.
