@@ -105,3 +105,13 @@ counts by reason. The labels are `no_tool_calls`, `cgroup_mismatch`,
 condition failed first; they are diagnostic categories, not verified kernel
 root causes. The original orphan rate is still reported unchanged. A unit test
 covers all four categories.
+
+Reprocessing the saved traces with these categories gave: Phase 2 smoke,
+1,486 `unrelated_process` and 292 `outside_tool_window` orphans (1,778 total);
+Phase 3 corpus, 1,375 `outside_tool_window` (1,375 total); Phase 5 injection
+run, 456 `outside_tool_window` (456 total); Phase 6 campaign, 328
+`outside_tool_window` and 6 `unrelated_process` (334 total). These are
+recomputed classifications using the current joiner and saved JSONL traces.
+They do not prove that every out-of-window event is irrelevant; tool logger
+windows and selected event scope still need investigation before treating
+missing correspondence as a benign explanation.
