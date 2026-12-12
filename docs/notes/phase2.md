@@ -96,3 +96,12 @@ are preserved under ignored `data/vm/phase2-*` files.
   how a process discovers its current cgroup path.
 - Linux kernel docs, “Control Group v2”, §Organizing Processes and §Delegation:
   <https://docs.kernel.org/admin-guide/cgroup-v2.html>.
+
+## Orphan diagnostics added: 2026-12-13
+
+Each orphan event now carries an `orphan_reason`, and the join metrics include
+counts by reason. The labels are `no_tool_calls`, `cgroup_mismatch`,
+`outside_tool_window`, and `unrelated_process`. They describe which join
+condition failed first; they are diagnostic categories, not verified kernel
+root causes. The original orphan rate is still reported unchanged. A unit test
+covers all four categories.

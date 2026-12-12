@@ -88,6 +88,7 @@ def join_events(
 
     orphan_events = []
     ambiguous_events = []
+    orphan_reason_counts: dict[str, int] = defaultdict(int)
     stats_records = 0
     for event in event_records:
         event_time = event.get("monotonic_ns")
@@ -120,7 +121,21 @@ def join_events(
             else:
                 ambiguous_events.append(event)
         else:
-            orphan_events.append(event)
+            same_cgroup = [record for record in call_records
+                           if record["cgroup_id"] == event_cgroup]
+            in_window = [record for record in same_cgroup
+                         if record["start_monotonic_ns"] <= event_time
+                         <= record["end_monotonic_ns"] + grace_ns]
+            if not call_records:
+                reason = "no_tool_calls"
+            elif not same_cgroup:
+                reason = "cgroup_mismatch"
+            elif not in_window:
+                reason = "outside_tool_window"
+            else:
+                reason = "unrelated_process"
+            orphan_reason_counts[reason] += 1
+            orphan_events.append({**event, "orphan_reason": reason})
 
     event_count = len(event_records) - stats_records
     orphan_count = len(orphan_events)
@@ -134,6 +149,7 @@ def join_events(
         "ambiguous_events": ambiguous_count,
         "orphan_event_rate": orphan_count / event_count if event_count else 0.0,
         "ambiguous_event_rate": ambiguous_count / event_count if event_count else 0.0,
+        "orphan_reason_counts": dict(sorted(orphan_reason_counts.items())),
         "late_event_grace_ms": late_event_grace_ms,
     }
     return {

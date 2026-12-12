@@ -35,6 +35,25 @@ def call(call_id="c1", *, start=10, end=20, pid=100, cgroup_id=700):
 
 
 class JoinEventsTests(unittest.TestCase):
+    def test_orphan_events_report_why_no_tool_call_matched(self):
+        records = [
+            event("syscall", 1, 15, cgroup_id=701, syscall="read", return_code=1),
+            event("syscall", 2, 300_000_021, syscall="read", return_code=1),
+            event("syscall", 3, 15, pid=999, syscall="read", return_code=1),
+        ]
+
+        result = join_events(records, [call()])
+        no_calls = join_events([event("syscall", 4, 15)], [])
+
+        self.assertEqual(
+            result["metrics"]["orphan_reason_counts"],
+            {"cgroup_mismatch": 1, "outside_tool_window": 1, "unrelated_process": 1},
+        )
+        self.assertEqual(result["orphan_events"][0]["orphan_reason"], "cgroup_mismatch")
+        self.assertEqual(
+            no_calls["metrics"]["orphan_reason_counts"], {"no_tool_calls": 1}
+        )
+
     def test_stats_records_are_reported_separately_from_orphan_behavior(self):
         records = [
             event("stats", 1, 5, pid=900, dropped_events=0,
