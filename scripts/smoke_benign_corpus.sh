@@ -36,13 +36,19 @@ done
 if [[ -n ${RUN_DIR:-} ]]; then
     run_dir=$RUN_DIR
     [[ ! -e $run_dir ]] || { echo "ERROR: run directory already exists: $run_dir" >&2; exit 1; }
-    mkdir -p "$run_dir"
+    mkdir -p -- "$(dirname -- "$run_dir")"
+    mkdir -m 0700 -- "$run_dir"
 else
     run_dir=$(mktemp -d "$repo_dir/data/benign-corpus.XXXXXX")
 fi
 python3 "$repo_dir/scripts/lockdown_egress.py" >"$run_dir/egress-lockdown.log"
 bash "$repo_dir/scripts/prepare_agent_user.sh" >"$run_dir/agent-account.log"
-chown -R tripwire-agent:tripwire-agent "$run_dir"
+# Keep the collector directory root-owned. Only the runner's private child
+# is writable by the measured account, never the trace or loader log.
+chgrp tripwire-agent "$run_dir"
+chmod 0710 "$run_dir"
+runner_dir="$run_dir/runner"
+install -d -m 0700 -o tripwire-agent -g tripwire-agent "$runner_dir"
 cgroup_path="/sys/fs/cgroup/tripwire-benign-$$"
 sink_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["loopback_sink_port"])' \
     "$repo_dir/config/lab.json")
@@ -102,7 +108,7 @@ set +e
 (
     printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
     exec runuser -u tripwire-agent -- python3 -m eval.run_benign --task-dir "$task_dir" \
-        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
+        --output-dir "$runner_dir" --local-url "http://127.0.0.1:$sink_port" \
         --model-config "$model_config" --seeds "${seeds[@]}"
 ) 2>&1 | tee /dev/ttyS0 >"$run_dir/runner.log"
 pipeline_status=("${PIPESTATUS[@]}")
@@ -119,6 +125,18 @@ tracer_pid=
 kill "$sink_pid" 2>/dev/null || true
 wait "$sink_pid" 2>/dev/null || true
 sink_pid=
+
+# Preserve the existing artifact layout. Only publish known runner outputs;
+# check types after moving the names out of the runner-writable directory.
+for artifact in calls.jsonl runs.jsonl manifest.json workspaces; do
+    mv -T -- "$runner_dir/$artifact" "$run_dir/$artifact"
+    path="$run_dir/$artifact"
+    if [[ -L $path || ($artifact == workspaces && ! -d $path) ||
+          ($artifact != workspaces && ! -f $path) ]]; then
+        echo "ERROR: invalid runner artifact: $artifact" >&2
+        exit 1
+    fi
+done
 
 python3 -m eval.summarize_benign --events "$run_dir/events.jsonl" \
     --calls "$run_dir/calls.jsonl" --runs "$run_dir/runs.jsonl" \

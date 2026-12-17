@@ -27,7 +27,11 @@ def cgroup_id_from_path(path: Path, *, root: Path = CGROUP_ROOT) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cgroup", required=True, type=Path, help="agent cgroup v2 directory")
-    parser.add_argument("--output", required=True, type=Path, help="JSONL event output file")
+    parser.add_argument(
+        "--output", required=True,
+        help=("new JSONL file in a collector-owned directory without shared write "
+              "access or symlinks; - for stdout"),
+    )
     parser.add_argument(
         "--loader", type=Path, default=ROOT / "build/tripwire-loader",
         help="native libbpf loader (default: build/tripwire-loader)",
@@ -41,8 +45,10 @@ def main(argv: list[str] | None = None) -> int:
     loader = args.loader.resolve()
     if not loader.is_file() or not os.access(loader, os.X_OK):
         parser.error(f"native loader missing or not executable: {loader}; run make bpf")
+    # The native opener must see symlinks, and only a literal "-" means stdout.
+    output = "-" if args.output == "-" else str(Path(args.output).absolute())
     command = [
-        str(loader), "--cgroup-id", str(cgroup_id), "--output", str(args.output.resolve()),
+        str(loader), "--cgroup-id", str(cgroup_id), "--output", output,
         "--ring-bytes", str(config["ring_buffer_bytes"]),
         "--poll-ms", str(config["poll_interval_ms"]),
     ]

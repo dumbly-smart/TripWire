@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "event_json.h"
+#include "trace_output.h"
 #include "tripwire.skel.h"
 
 #include <bpf/bpf.h>
@@ -238,14 +239,10 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    if (strcmp(output_path, "-") == 0)
-        event_output = stdout;
-    else {
-        event_output = fopen(output_path, "w");
-        if (event_output == NULL) {
-            fprintf(stderr, "tripwire: open %s: %s\n", output_path, strerror(errno));
-            return EXIT_FAILURE;
-        }
+    event_output = open_trace_output(output_path);
+    if (event_output == NULL) {
+        fprintf(stderr, "tripwire: open %s: %s\n", output_path, strerror(errno));
+        return EXIT_FAILURE;
     }
     offset_signed = (int64_t)clock_ns(CLOCK_REALTIME) -
                     (int64_t)clock_ns(CLOCK_MONOTONIC);

@@ -32,10 +32,10 @@ $(BUILD)/tripwire.skel.h: $(BUILD)/tripwire.bpf.o
 	bpftool gen skeleton $< name tripwire_bpf > $@.tmp
 	mv $@.tmp $@
 
-$(BUILD)/tripwire-loader: loader.c event_json.c event_json.h event.h $(BUILD)/tripwire.skel.h
+$(BUILD)/tripwire-loader: loader.c trace_output.c event_json.c event_json.h trace_output.h event.h $(BUILD)/tripwire.skel.h
 	$(CC) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
 		$(LIBBPF_CFLAGS) -I$(ROOT)/bpf -I$(BUILD) \
-		loader.c event_json.c -o $@ $(LIBBPF_LIBS)
+		loader.c trace_output.c event_json.c -o $@ $(LIBBPF_LIBS)
 
 clean:
 	rm -f $(BUILD)/tripwire.bpf.o $(BUILD)/tripwire.skel.h $(BUILD)/tripwire-loader
