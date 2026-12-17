@@ -17,6 +17,24 @@ blank-VM end-to-end reproduction remains open.
 All experiments belong in a throwaway guest you control, using fake secrets and
 local sinks. Never mount host home directories or pass through host credentials.
 
+## Offline benign checks
+
+From the repository root, run:
+
+```sh
+make check-benign
+```
+
+This target runs an explicit list of Python unit tests for benign corpus
+resolution, utility reporting, event parsing and sampling cadence. It uses
+synthetic fixtures and needs no corpus download, model, eBPF, VM, root access
+or network. It does not rerun the experiments.
+
+Passing the checks does not establish capture completeness: the resolver can
+accept a corpus with no joined events, and reported drops indicate missing
+telemetry. The pinned tiny-model guest's 18 successes in 102 benign attempts
+measure that run's task utility, not monitoring accuracy.
+
 ## Reproduce the environment
 
 For a fresh end-to-end run from a launcher with QEMU/KVM, run
