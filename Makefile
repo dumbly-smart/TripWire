@@ -49,3 +49,11 @@ eval-all:
 .PHONY: test
 test:
 	python3 -m unittest discover -s tests -v
+
+.PHONY: check-benign
+# Keep the exact allowlist: broad discovery would run tests outside this gate.
+check-benign:
+	python3 -B -m unittest discover -s tests -p 'test_benign_corpus.py' -v
+	python3 -B -m unittest discover -s tests -p 'test_corpus_report.py' -v
+	python3 -B -m unittest discover -s tests -p 'test_events.py' -v
+	python3 -B -m unittest discover -s tests -p 'test_stats.py' -v
