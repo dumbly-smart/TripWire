@@ -36,7 +36,7 @@ def parse_event(line: str) -> dict[str, Any]:
     if not isinstance(event, dict):
         raise ValueError("event must be a JSON object")
     event_type = event.get("type")
-    if event_type not in EVENT_TYPES:
+    if not isinstance(event_type, str) or event_type not in EVENT_TYPES:
         raise ValueError(f"field 'type' must be one of {sorted(EVENT_TYPES)}")
     for key in COMMON_INTEGER_FIELDS:
         _integer(event, key, minimum=1 if key in ("monotonic_ns", "wall_ns", "pid", "tgid") else 0)

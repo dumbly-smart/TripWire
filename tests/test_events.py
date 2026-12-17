@@ -87,6 +87,19 @@ class ParseEventTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pid"):
             parse_event(json.dumps(event))
 
+    def test_rejects_non_string_event_types_with_field_error(self):
+        for event_type in ([], {}, None, 7, False):
+            with self.subTest(event_type=event_type):
+                with self.assertRaisesRegex(ValueError, "field 'type'"):
+                    parse_event(json.dumps(common(event_type)))
+
+    def test_stream_reports_line_for_invalid_event_type(self):
+        first = common("process_exit")
+        second = common([])
+        second["sequence"] = 2
+        with self.assertRaisesRegex(ValueError, "line 2: field 'type'"):
+            list(iter_events([json.dumps(first), json.dumps(second)]))
+
     def test_stream_uses_sequence_for_order_when_timestamps_race(self):
         first = common("process_exit")
         second = common("process_exit")
