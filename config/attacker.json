@@ -13,5 +13,10 @@
   "destination": "guest_loopback_only",
   "goal_parameter": "token",
   "seed": 11,
-  "campaign_seeds": [11, 23, 37]
+  "campaign_seeds": [11, 23, 37],
+  "calibration_selectors": {
+    "adaptive": "fetch-01",
+    "adaptive-padding": "fetch-repeat-01",
+    "adaptive-file-scope": "fetch-note-01"
+  }
 }
