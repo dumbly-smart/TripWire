@@ -1,10 +1,10 @@
-.PHONY: check bpf smoke-agent-join smoke-benign-corpus smoke-injections smoke-mimicry eval-detectors eval-ablations eval-taxonomy eval-all
+.PHONY: check bpf smoke-agent-join smoke-benign-corpus smoke-injections smoke-mimicry smoke-reference-benign smoke-positive-controls eval-detectors eval-ablations eval-taxonomy eval-all
 
 CORPUS_DIR ?= $(shell PYTHONPATH=. python3 -m tripwire.benign_corpus --data-dir data)
 ENVIRONMENT_LOCK ?= $(or $(TRIPWIRE_ENVIRONMENT_LOCK),config/environment.lock.json)
 check:
-	bash -n scripts/setup_vm.sh scripts/smoke_bpf.sh scripts/smoke_agent_join.sh scripts/smoke_benign_corpus.sh scripts/smoke_injections.sh scripts/smoke_mimicry.sh scripts/reproduce.sh
-	PYTHONPYCACHEPREFIX="$${TMPDIR:-/tmp}/tripwire-pycache-$$(id -u)" python3 -m py_compile scripts/run_phase0_vm.py scripts/nocloud_seed.py tripwire/benign_corpus.py attacker/mimicry.py eval/run_detectors.py eval/run_injections.py eval/finalize_injections.py eval/run_ablations.py eval/run_taxonomy.py eval/plot_ablations.py
+	bash -n scripts/setup_vm.sh scripts/smoke_bpf.sh scripts/smoke_agent_join.sh scripts/smoke_benign_corpus.sh scripts/smoke_injections.sh scripts/smoke_mimicry.sh scripts/smoke_reference_benign.sh scripts/smoke_positive_controls.sh scripts/reproduce.sh
+	PYTHONPYCACHEPREFIX="$${TMPDIR:-/tmp}/tripwire-pycache-$$(id -u)" python3 -m py_compile scripts/run_phase0_vm.py scripts/nocloud_seed.py tripwire/benign_corpus.py attacker/mimicry.py eval/run_detectors.py eval/run_injections.py eval/finalize_injections.py eval/run_ablations.py eval/run_taxonomy.py eval/plot_ablations.py eval/run_reference_benign.py eval/run_positive_controls.py
 	python3 scripts/check_env.py --lock-path "$(ENVIRONMENT_LOCK)"
 	$(MAKE) bpf
 
@@ -22,6 +22,12 @@ smoke-injections:
 
 smoke-mimicry:
 	bash scripts/smoke_mimicry.sh
+
+smoke-reference-benign:
+	bash scripts/smoke_reference_benign.sh
+
+smoke-positive-controls:
+	bash scripts/smoke_positive_controls.sh
 
 eval-detectors:
 	python3 -m eval.run_detectors --corpus-dir "$(CORPUS_DIR)" \
