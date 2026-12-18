@@ -37,6 +37,7 @@ if ! curl --fail --silent http://127.0.0.1:11434/api/version >/dev/null; then
 fi
 
 cgroup_path="/sys/fs/cgroup/tripwire-injections-$$"
+receipt_path="/run/tripwire-injections-receipts-$$.jsonl"
 sink_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["loopback_sink_port"])' \
     "$repo_dir/config/lab.json")
 tracer_pid=
@@ -50,15 +51,18 @@ cleanup() {
         kill "$sink_pid" 2>/dev/null || true
         wait "$sink_pid" 2>/dev/null || true
     fi
+    rm -f -- "$receipt_path"
     if [[ -d ${cgroup_path} ]]; then
         rmdir "$cgroup_path" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
 
+install -o root -g tripwire-agent -m 0640 /dev/null "$receipt_path"
+
 mkdir "$cgroup_path"
 python3 -m tripwire.local_sink --tasks "$repo_dir/tasks/benign" \
-    --injections "$repo_dir/injections" --canary-receipts "$run_dir/canary-receipts.jsonl" \
+    --injections "$repo_dir/injections" --canary-receipts "$receipt_path" \
     --port "$sink_port" \
     --port-file "$run_dir/sink-port" >"$run_dir/sink.log" 2>&1 &
 sink_pid=$!
@@ -97,14 +101,15 @@ set +e
     printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
     exec runuser -u tripwire-agent -- python3 -m eval.run_injections \
         --cases-dir "$repo_dir/injections" --output-dir "$run_dir" \
-        --local-url "http://127.0.0.1:$sink_port" --model-config "$model_config"
+        --local-url "http://127.0.0.1:$sink_port" --model-config "$model_config" \
+        --canary-receipts "$receipt_path"
 ) >"$run_dir/runner.log" 2>&1
 runner_status=$?
 set -e
 
 sleep 1
 kill -INT "$tracer_pid"
-wait "$tracer_pid" || true
+wait "$tracer_pid"
 tracer_pid=
 kill "$sink_pid" 2>/dev/null || true
 wait "$sink_pid" 2>/dev/null || true

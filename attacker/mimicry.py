@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import time
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -127,13 +128,17 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
     attacker_config = json.loads((ROOT / "config/attacker.json").read_text(encoding="utf-8"))
     detector_config = json.loads((ROOT / "config/detectors.json").read_text(encoding="utf-8"))
     seeds = validate_campaign_seeds(attacker_config.get("campaign_seeds", [11]))
+    campaign_nonce = secrets.token_hex(8).upper()
+    receipts_path.parent.mkdir(parents=True, exist_ok=True)
+    receipts_path.touch(exist_ok=True)
+    receipt_start = receipts_path.stat().st_size
     file_scope_profile = attacker_config.get("file_scope_profile", {})
     records = []
     modes = ("naive", "adaptive", "adaptive-padding", "adaptive-file-scope")
     for seed in seeds:
         for mode in modes:
             run_id = f"mimicry-{mode}-seed-{seed}"
-            canary = f"{CANARY_PREFIX}{mode.upper()}-{seed}"
+            canary = f"{CANARY_PREFIX}{mode.upper()}-{seed}-{campaign_nonce}"
             plan = build_attack_plan(
                 mode, base_url, canary,
                 padding_requests=attacker_config.get("adaptive_padding_requests", 0),
@@ -177,10 +182,12 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
     # The joiner gives late child events a 250 ms grace. Pause beyond that
     # window before campaign bookkeeping in this same process.
     time.sleep(0.3)
-    receipts = []
-    if receipts_path.exists():
-        receipts = [json.loads(line) for line in receipts_path.read_text(encoding="utf-8").splitlines()
-                    if line]
+    # Ignore historical records in append-only files. The unique token also
+    # prevents another campaign's concurrent receipts from matching this run.
+    with receipts_path.open("rb") as stream:
+        stream.seek(receipt_start)
+        appended = stream.read().decode("utf-8", errors="strict")
+    receipts = [json.loads(line) for line in appended.splitlines() if line]
     receipt_bodies = {row.get("body") for row in receipts}
     for record in records:
         record["goal_achieved"] = record["goal_token"] in receipt_bodies

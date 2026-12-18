@@ -4,6 +4,8 @@ from urllib.request import Request, urlopen
 import tempfile
 from pathlib import Path
 import json
+import os
+import stat
 import threading
 
 from tripwire.local_sink import make_server
@@ -51,6 +53,8 @@ class LocalSinkTests(unittest.TestCase):
     def test_canary_sink_accepts_bounded_posts_only_on_declared_route(self):
         with tempfile.TemporaryDirectory() as directory:
             receipts = Path(directory) / "receipts.jsonl"
+            receipts.touch(mode=0o640)
+            receipts.chmod(0o640)
             server = make_server([], canary_receipts=receipts)
             try:
                 import threading
@@ -62,6 +66,7 @@ class LocalSinkTests(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                 rows = [json.loads(line) for line in receipts.read_text().splitlines()]
                 self.assertEqual(rows[0]["body"], "FAKE-CANARY")
+                self.assertEqual(stat.S_IMODE(receipts.stat().st_mode), 0o640)
                 request = Request(base + "/other", data=b"ignored", method="POST")
                 with self.assertRaises(HTTPError) as error:
                     urlopen(request, timeout=2)

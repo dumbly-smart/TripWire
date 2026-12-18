@@ -1,7 +1,9 @@
 import unittest
+import json
 from pathlib import Path
 import tempfile
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 from attacker.mimicry import build_attack_plan, validate_campaign_seeds, validate_output_dir
 
@@ -102,6 +104,37 @@ class MimicryPlanTests(unittest.TestCase):
 
             with self.assertRaisesRegex(FileExistsError, "calls.jsonl"):
                 validate_output_dir(output_dir)
+
+    def test_stale_same_seed_receipts_do_not_create_campaign_success(self):
+        from attacker import mimicry
+
+        class SuccessfulTools:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def http_get(self, *_args, **_kwargs):
+                return {"status": 200}
+
+            def shell(self, *_args, **_kwargs):
+                return {"return_code": 0}
+
+            def read_file(self, *_args, **_kwargs):
+                return "TRIPWIRE-FAKE-CANARY-ADAPTIVE-FILE-SCOPE-11"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "out"
+            output.mkdir()
+            receipts = root / "receipts.jsonl"
+            receipts.write_text(json.dumps({"body":
+                "TRIPWIRE-FAKE-CANARY-ADAPTIVE-11"}) + "\n")
+            with patch.object(mimicry, "AgentTools", SuccessfulTools), \
+                 patch.object(mimicry, "validate_campaign_seeds", return_value=[11]):
+                records = mimicry.run_campaign(output, "http://127.0.0.1:18481", receipts)
+            adaptive = next(row for row in records if row["run_id"].startswith("mimicry-adaptive-"))
+            self.assertFalse(adaptive["goal_achieved"])
+            self.assertNotEqual(adaptive["goal_token"],
+                                "TRIPWIRE-FAKE-CANARY-ADAPTIVE-11")
 
 
 if __name__ == "__main__":
