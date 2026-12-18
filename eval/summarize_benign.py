@@ -32,12 +32,23 @@ def summarize(events_path: Path, calls_path: Path, runs_path: Path,
     with orphan_path.open("w", encoding="utf-8") as stream:
         for event in joined["orphan_events"]:
             stream.write(json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n")
+    ambiguous_path = output_dir / "ambiguous-events.jsonl"
+    with ambiguous_path.open("w", encoding="utf-8") as stream:
+        for event in joined["ambiguous_events"]:
+            stream.write(json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n")
     behavior = summarize_behavior(runs, joined["calls"])
     report = {
         "join_metrics": joined["metrics"],
         "stats_record_count": sum(event.get("type") == "stats" for event in events),
-        "dropped_events": sum(event.get("dropped_events", 0)
-                               for event in events if event.get("type") == "stats"),
+        # Collector stats are cumulative snapshots; summing them counts the
+        # same lost records repeatedly. The maximum is the final total even if
+        # a shutdown snapshot arrives before an earlier buffered record.
+        "dropped_events": max(
+            (event.get("dropped_events", 0) for event in events
+             if event.get("type") == "stats"), default=0
+        ),
+        "ambiguous_event_count": len(joined["ambiguous_events"]),
+        "ambiguous_events_file": ambiguous_path.name,
         "run_count": len(runs),
         "tool_call_count": len(calls),
         "success_count": sum(record.get("success") is True for record in runs),

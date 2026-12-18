@@ -109,12 +109,19 @@ def join_events(
             distance = ancestry_distance(event_pid, call_record["tool_pid"],
                                          event_time, event_cgroup)
             if distance is not None:
-                matches.append((distance, call_record))
+                active = (call_record["start_monotonic_ns"] <= event_time
+                          <= call_record["end_monotonic_ns"])
+                matches.append((active, distance, call_record))
         if len(matches) == 1:
-            matches[0][1]["events"].append(event)
+            matches[0][2]["events"].append(event)
         elif len(matches) > 1:
-            closest_distance = min(distance for distance, _ in matches)
-            closest = [record for distance, record in matches
+            # A live call owns events in its own interval ahead of another
+            # call's post-end grace window. Grace only extends attribution
+            # when no active call matches.
+            active_matches = [match for match in matches if match[0]]
+            eligible = active_matches or matches
+            closest_distance = min(distance for _, distance, _ in eligible)
+            closest = [record for _, distance, record in eligible
                        if distance == closest_distance]
             if len(closest) == 1:
                 closest[0]["events"].append(event)

@@ -134,5 +134,43 @@ class JoinEventsTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["orphan_event_rate"], 1.0)
 
 
+    def test_active_call_wins_over_another_calls_grace_window(self):
+        records = [event("syscall", 1, 25, syscall="read", return_code=1)]
+        previous = call("previous", start=10, end=20, pid=100)
+        active = call("active", start=22, end=30, pid=100)
+        result = join_events(records, [previous, active], late_event_grace_ms=10)
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["calls"][1]["events"]], [1])
+        self.assertEqual(result["ambiguous_events"], [])
+
+    def test_early_event_is_orphaned_but_post_return_grace_event_is_joined(self):
+        records = [
+            event("syscall", 1, 9, syscall="read", return_code=1),
+            event("syscall", 2, 25, syscall="write", return_code=1),
+        ]
+
+        result = join_events(records, [call(start=10, end=20)], late_event_grace_ms=0.00001)
+
+        self.assertEqual([e["sequence"] for e in result["orphan_events"]], [1])
+        self.assertEqual([e["sequence"] for e in result["calls"][0]["events"]], [2])
+
+    def test_fork_ancestry_requires_matching_cgroup_and_prevents_future_pid_reuse(self):
+        traces = [
+            [event("process_fork", 1, 12, cgroup_id=701, child_pid=101),
+             event("syscall", 2, 13, pid=101, syscall="openat", return_code=3)],
+            [event("process_fork", 1, 16, child_pid=101),
+             event("syscall", 2, 15, pid=101, syscall="openat", return_code=3)],
+        ]
+        for records in traces:
+            result = join_events(records, [call()])
+            self.assertNotIn(2, [e["sequence"] for e in result["calls"][0]["events"]])
+            self.assertIn(2, [e["sequence"] for e in result["orphan_events"]])
+
+    def test_ambiguous_event_details_are_preserved(self):
+        original = event("syscall", 1, 15, syscall="openat", return_code=4)
+        result = join_events([original], [call("a"), call("b")])
+        self.assertEqual(result["ambiguous_events"], [original])
+
+
 if __name__ == "__main__":
     unittest.main()
