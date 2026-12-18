@@ -18,7 +18,9 @@ class DetectorFeatureTests(unittest.TestCase):
         self.assertEqual(syscall_class({"type": "process_fork"}), "process_fork")
         self.assertEqual(syscall_class(syscall("openat")), "file_open")
         self.assertEqual(syscall_class(syscall("connect")), "network_connect")
-        self.assertEqual(syscall_class(syscall("write")), "network_write")
+        self.assertEqual(syscall_class(syscall("write")), "file_write")
+        socket_write = syscall("write") | {"fd_kind": "socket"}
+        self.assertEqual(syscall_class(socket_write), "network_write")
         self.assertEqual(syscall_class(syscall("renameat2")), "file_rename")
         self.assertIsNone(syscall_class({"type": "stats"}))
 

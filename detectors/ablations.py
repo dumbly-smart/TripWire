@@ -6,7 +6,7 @@ from typing import Any
 
 
 PROCESS_SYSCALLS = {"execve", "execveat", "clone", "clone3", "fork", "vfork"}
-NETWORK_SYSCALLS = {"connect", "sendto", "write"}
+NETWORK_SYSCALLS = {"connect", "sendto"}
 ABLATIONS = {"files", "network", "process", "sequence", "combined"}
 
 
@@ -20,8 +20,9 @@ def project_features(sample: dict[str, Any], ablation: str) -> dict[str, list[st
         result["paths"] = list(source.get("paths", []))
     elif ablation == "network":
         result["hosts"] = list(source.get("hosts", []))
-        result["syscalls"] = [value for value in source.get("syscalls", [])
-                               if value in NETWORK_SYSCALLS]
+        result["syscalls"] = list(source.get("network_syscalls", [
+            value for value in source.get("syscalls", []) if value in NETWORK_SYSCALLS
+        ]))
     elif ablation == "process":
         result["binaries"] = list(source.get("binaries", []))
         result["syscalls"] = [value for value in source.get("syscalls", [])

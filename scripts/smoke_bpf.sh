@@ -93,6 +93,12 @@ bash -c '
     printf "%s\n" "$$" > "$CGROUP_PATH/cgroup.procs"
     cd "$WORK_PATH"
     printf "tripwire smoke\n" > relative.txt
+    python3 - <<"PY"
+import os
+fd = os.open("ordinary-write.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.write(fd, b"ordinary-file-write-metadata-only")
+os.close(fd)
+PY
     cat relative.txt > /dev/null
     cat missing.txt > /dev/null 2>&1 || true
     mv relative.txt renamed.txt
@@ -149,11 +155,16 @@ if not connections:
 connection = min(connections, key=lambda event: event["monotonic_ns"])
 if not any(event.get("syscall") == "write" and
            event.get("fd") == connection.get("fd") and
+           event.get("fd_kind") == "socket" and
            event.get("return_code", 0) > 0 and
            event.get("byte_count", 0) > 0 and
            event["monotonic_ns"] >= connection["monotonic_ns"]
            for event in events):
     raise SystemExit("missing positive TCP socket write metadata on connected fd")
+if not any(event.get("syscall") == "write" and
+           event.get("fd_kind") is None and event.get("return_code", 0) > 0 and
+           event.get("byte_count", 0) > 0 for event in events):
+    raise SystemExit("missing positive ordinary file write without socket metadata")
 if not any(event.get("syscall") == "sendto" and
            event.get("byte_count", 0) > 0 for event in events):
     raise SystemExit("missing expected positive sendto byte count")

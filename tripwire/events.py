@@ -46,6 +46,8 @@ def parse_event(line: str) -> dict[str, Any]:
     if event_type == "syscall":
         if not isinstance(event.get("syscall"), str) or not event["syscall"]:
             raise ValueError("field 'syscall' must be a non-empty string")
+        if "fd_kind" in event and event["fd_kind"] not in {"socket"}:
+            raise ValueError("field 'fd_kind' must be 'socket' when present")
         _integer(event, "return_code", minimum=-(1 << 63))
         for key in ("path", "path2", "address"):
             if key in event and event[key] is not None and not isinstance(event[key], str):

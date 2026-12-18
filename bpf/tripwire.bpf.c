@@ -138,6 +138,41 @@ static __always_inline void read_user_sockaddr(struct tripwire_event *event,
     event->flags |= TW_HAS_ADDRESS;
 }
 
+/* Resolve only socket-vs-non-socket metadata; never inspect the write buffer. */
+static __always_inline int fd_is_socket(__s32 fd)
+{
+#define TRIPWIRE_FD_SCAN_LIMIT 4096
+    struct task_struct *task;
+    struct files_struct *files;
+    struct fdtable *fdt;
+    struct file *file = NULL;
+    struct inode *inode;
+    umode_t mode = 0;
+
+    /* Keep pointer arithmetic verifier-bounded; unusually high fds are unknown. */
+    if (fd < 0 || fd >= TRIPWIRE_FD_SCAN_LIMIT)
+        return 0;
+    task = (struct task_struct *)bpf_get_current_task_btf();
+    files = BPF_CORE_READ(task, files);
+    if (!files)
+        return 0;
+    fdt = BPF_CORE_READ(files, fdt);
+    if (!fdt || (__u32)fd >= BPF_CORE_READ(fdt, max_fds))
+        return 0;
+    /* The live max_fds check protects the table; the cap bounds the offset. */
+    bpf_probe_read_kernel(&file, sizeof(file),
+                          (const char *)fdt->fd +
+                          (__u32)fd * sizeof(file));
+    if (!file)
+        return 0;
+    inode = BPF_CORE_READ(file, f_inode);
+    if (!inode)
+        return 0;
+    mode = BPF_CORE_READ(inode, i_mode);
+    return (mode & 0170000) == 0140000;
+#undef TRIPWIRE_FD_SCAN_LIMIT
+}
+
 static __always_inline void begin_syscall(
     const char *name,
     const char *path, const char *path2, __s32 dirfd, __s32 fd,
@@ -161,6 +196,8 @@ static __always_inline void begin_syscall(
     temporary->event.dirfd = dirfd;
     temporary->event.fd = fd;
     temporary->event.byte_count = byte_count;
+    if (name[0] == 'w' && fd_is_socket(fd))
+        temporary->event.flags |= TW_FD_SOCKET;
     if (path) {
         temporary->event.flags |= TW_HAS_PATH;
         if (read_user_path(temporary->event.path, path))

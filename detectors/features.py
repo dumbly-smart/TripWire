@@ -15,7 +15,6 @@ _SYSCALL_CLASSES = {
     "openat": "file_open", "unlinkat": "file_unlink",
     "renameat": "file_rename", "renameat2": "file_rename",
     "connect": "network_connect", "sendto": "network_send",
-    # The tracer reports write only when the fd resolves to a socket.
     "write": "network_write",
 }
 _CORPUS_RUN_DIR = re.compile(r"(?:phase3|mimicry)-corpus-[0-9a-f]{12}\Z")
@@ -26,6 +25,8 @@ def syscall_class(event: dict[str, Any]) -> str | None:
     event_type = event.get("type")
     if event_type == "syscall":
         name = event.get("syscall")
+        if name == "write":
+            return "network_write" if event.get("fd_kind") == "socket" else "file_write"
         return _SYSCALL_CLASSES.get(name, "other_syscall") if isinstance(name, str) else None
     if event_type == "process_fork":
         return "process_fork"
@@ -53,6 +54,7 @@ def extract_sample_features(run_id: str, task_type: str,
     """Extract sets for allowlists and an ordered (tool, syscall-class) sequence."""
     features: dict[str, set[str]] = {
         "paths": set(), "binaries": set(), "hosts": set(), "syscalls": set(),
+        "network_syscalls": set(),
     }
     sequences: list[str] = []
     ordered_calls = sorted(joined_calls, key=lambda call: call.get("start_monotonic_ns", 0))
@@ -67,7 +69,10 @@ def extract_sample_features(run_id: str, task_type: str,
                 sequences.append(f"{tool}|{token_class}")
             if isinstance(syscall, str):
                 features["syscalls"].add(syscall)
-                if syscall in {"openat", "unlinkat", "renameat", "renameat2"}:
+                if syscall in {"connect", "sendto"} or (
+                        syscall == "write" and event.get("fd_kind") == "socket"):
+                    features["network_syscalls"].add(syscall)
+                if syscall in {"openat", "unlink", "unlinkat", "rename", "renameat", "renameat2"}:
                     for key in ("path", "path2"):
                         path = event.get(key)
                         if isinstance(path, str) and path:

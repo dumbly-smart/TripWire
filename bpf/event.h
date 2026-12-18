@@ -24,6 +24,8 @@ enum tripwire_event_flags {
     TW_HAS_ADDRESS = 1U << 2,
     TW_PATH_TRUNCATED = 1U << 3,
     TW_PATH2_TRUNCATED = 1U << 4,
+    /* Set on write when the fd resolved to a socket at syscall entry. */
+    TW_FD_SOCKET = 1U << 5,
 };
 
 /* Fixed-size ABI keeps ring-buffer records simple to verify and consume. */

@@ -41,6 +41,14 @@ class ParseEventTests(unittest.TestCase):
 
         self.assertEqual(parse_event(json.dumps(event))["fd"], -1)
 
+    def test_parses_socket_fd_kind_and_rejects_unknown_kind(self):
+        event = common("syscall")
+        event.update(syscall="write", return_code=1, fd=9, fd_kind="socket")
+        self.assertEqual(parse_event(json.dumps(event))["fd_kind"], "socket")
+        event["fd_kind"] = "file"
+        with self.assertRaisesRegex(ValueError, "fd_kind"):
+            parse_event(json.dumps(event))
+
     def test_parses_process_fork(self):
         event = common("process_fork")
         event.update(child_pid=43)

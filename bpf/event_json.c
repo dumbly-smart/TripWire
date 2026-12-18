@@ -185,6 +185,8 @@ size_t event_json_write(char *output, size_t capacity,
                       (int)sizeof(event->syscall), event->syscall,
                       (long long)event->return_code, event->dirfd, event->fd,
                       (unsigned long long)event->byte_count);
+        if (event->flags & TW_FD_SOCKET)
+            append_bytes(&writer, ",\"fd_kind\":\"socket\"", sizeof(",\"fd_kind\":\"socket\"") - 1);
         if (event->flags & TW_HAS_PATH) {
             append_bytes(&writer, ",\"path\":", sizeof(",\"path\":") - 1);
             append_string(&writer, event->path, sizeof(event->path));
