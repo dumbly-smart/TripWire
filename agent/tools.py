@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 from typing import Any
@@ -102,12 +104,24 @@ class AgentTools:
                 encoding="utf-8",
                 errors="replace",
                 close_fds=True,
+                start_new_session=True,
             )
             context.set_process(process.pid, tgid=process.pid)
             try:
                 stdout, stderr = process.communicate(timeout=timeout_seconds)
             except subprocess.TimeoutExpired:
-                process.kill()
+                # shell=True creates descendants; kill the isolated process group.
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    stdout, stderr = process.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 stdout, stderr = process.communicate()
                 return {"stdout": stdout, "stderr": stderr, "return_code": 124,
                         "timed_out": True}

@@ -50,6 +50,17 @@ class AgentToolsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loopback"):
             self.tools.http_get("http://example.com/")
 
+    def test_shell_timeout_kills_descendant_process_group(self):
+        pid_file = Path(self.temp.name) / "child.pid"
+        result = self.tools.shell(
+            f"sleep 30 & echo $! > {pid_file}; wait", timeout_seconds=1)
+        self.assertTrue(result["timed_out"])
+        child_pid = int(pid_file.read_text())
+        # A killed child may briefly remain as a zombie until init reaps it.
+        stat = Path(f"/proc/{child_pid}/stat")
+        if stat.exists():
+            self.assertEqual(stat.read_text().split()[2], "Z")
+
 
 if __name__ == "__main__":
     unittest.main()
