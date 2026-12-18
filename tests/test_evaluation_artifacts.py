@@ -23,6 +23,8 @@ class EvaluationArtifactTests(unittest.TestCase):
             (directory / "runs.jsonl").write_text(
                 json.dumps(record) + "\n", encoding="utf-8")
             (directory / "joined.jsonl").write_text("", encoding="utf-8")
+        (self.benign / "manifest.json").write_text(
+            json.dumps({"model": "test-model"}), encoding="utf-8")
 
         detector_config = {
             "task_split_seed": 13, "calibration_fraction": 0.2,
