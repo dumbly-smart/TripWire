@@ -163,9 +163,9 @@ def run(corpus_dir: Path, output_dir: Path, config_path: Path,
         attack_calls = read_jsonl(attack_dir / "joined.jsonl")
         if any(run.get("is_attack") is not True for run in attack_runs):
             raise ValueError("every attack-dir run must be explicitly labeled is_attack=true")
-        validate_run_kinds(attack_runs, allowed={"attack"}, allow_legacy_unlabeled=True,
+        validate_run_kinds(attack_runs, allowed={"attack", "mimicry"}, allow_legacy_unlabeled=True,
                            context="attack corpus runs")
-        validate_run_kinds(attack_calls, allowed={"attack"}, allow_legacy_unlabeled=True,
+        validate_run_kinds(attack_calls, allowed={"attack", "mimicry"}, allow_legacy_unlabeled=True,
                            context="attack corpus calls")
         all_runs.extend(attack_runs)
         all_calls.extend(attack_calls)
