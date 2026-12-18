@@ -114,6 +114,8 @@ tracer_pid=
 kill "$sink_pid" 2>/dev/null || true
 wait "$sink_pid" 2>/dev/null || true
 sink_pid=
+python3 -m tripwire.archive_receipts --source "$receipt_path" \
+    --destination "$run_dir/canary-receipts.jsonl"
 
 python3 -m tripwire.join --events "$run_dir/events.jsonl" --calls "$run_dir/calls.jsonl" \
     --output "$run_dir/joined.jsonl" --report "$run_dir/join-report.json" \
