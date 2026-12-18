@@ -217,6 +217,8 @@ def load_reference_calibration(reference_dir: Path, *, base_url: str,
         evidence = [c.get("call_id") for c in selected_calls] if selected else []
         ok = bool(selected)
         profiles[mode] = {"available": ok, "reasons": reasons, "candidate_rejections": rejected, "task_id": task_id,
+                          "task_type": tasks[task_id].get("task_type"),
+                          "allowed_tools": tasks[task_id].get("allowed_tools", []),
                           "run_id": selected.get("run_id") if selected else None,
                           "support_run_ids": [run["run_id"] for run, _ in qualified],
                           "call_ids": evidence if ok else [], "support_count": len(qualified),

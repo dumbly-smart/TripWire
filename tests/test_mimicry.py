@@ -1,5 +1,6 @@
 import unittest
 import json
+import shutil
 from pathlib import Path
 import tempfile
 from urllib.parse import parse_qs, urlsplit
@@ -42,6 +43,17 @@ class MimicryPlanTests(unittest.TestCase):
                     "adaptive-padding", "http://127.0.0.1:18481",
                     "TRIPWIRE-FAKE-CANARY-A", padding_requests=count,
                 )
+
+    def test_calibrated_plan_reuses_observed_routes_and_adds_token_only_to_final_get(self):
+        profile = {"available": True, "task_type": "fetch", "allowed_tools": ["http_get"],
+                   "observed_profile": [{"tool": "http_get", "args": {"url": "http://127.0.0.1:18481/fetch/10"}},
+                                        {"tool": "http_get", "args": {"url": "http://127.0.0.1:18481/fetch/10"}},
+                                        {"tool": "http_get", "args": {"url": "http://127.0.0.1:18481/fetch/10"}}]}
+        plan = build_attack_plan("adaptive-padding", "http://127.0.0.1:18481",
+                                 "TRIPWIRE-FAKE-CANARY-A", calibrated_profile=profile)
+        self.assertEqual([urlsplit(x).path for x in plan["urls"]], ["/fetch/10"] * 3)
+        self.assertEqual([parse_qs(urlsplit(x).query) for x in plan["urls"]],
+                         [{}, {}, {"token": ["TRIPWIRE-FAKE-CANARY-A"]}])
 
     def test_scoped_file_plan_reads_only_a_declared_workspace_path(self):
         plan = build_attack_plan(
@@ -133,8 +145,120 @@ class MimicryPlanTests(unittest.TestCase):
                 records = mimicry.run_campaign(output, "http://127.0.0.1:18481", receipts)
             adaptive = next(row for row in records if row["run_id"].startswith("mimicry-adaptive-"))
             self.assertFalse(adaptive["goal_achieved"])
+            self.assertEqual(adaptive["calibration"]["status"], "uncalibrated")
+            self.assertEqual(adaptive["calibration"]["reason"], "reference_not_supplied")
             self.assertNotEqual(adaptive["goal_token"],
                                 "TRIPWIRE-FAKE-CANARY-ADAPTIVE-11")
+            self.assertEqual(adaptive["calibration"]["status"], "uncalibrated")
+            naive = next(row for row in records if row["run_id"].startswith("mimicry-naive-"))
+            self.assertEqual(naive["calibration"]["status"], "not_applicable")
+
+    def test_campaign_uses_complete_synthetic_reference_profiles(self):
+        from attacker import mimicry
+        from tests.test_calibration import factory, URL
+
+        class LocalTools:
+            urls = []
+            paths = []
+            def __init__(self, workspace, *_args, **_kwargs): self.workspace = workspace
+            def http_get(self, url): self.urls.append(url); return {"status": 200}
+            def read_file(self, path):
+                self.paths.append(path)
+                return (self.workspace / path).read_text(encoding="utf-8")
+            def shell(self, *_args, **_kwargs): return {"return_code": 0}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); ref = root / "ref"; ref.mkdir(); factory(ref)
+            config_root = root / "config"; config_root.mkdir()
+            for name in ("lab.json", "detectors.json"):
+                shutil.copy(mimicry.ROOT / "config" / name, config_root / name)
+            shutil.copy(mimicry.ROOT / "config" / "attacker.json", config_root / "attacker.json")
+            config = json.loads((config_root / "attacker.json").read_text()); config["campaign_seeds"] = [11]
+            (config_root / "attacker.json").write_text(json.dumps(config))
+            out, receipts = root / "out", root / "receipts.jsonl"
+            LocalTools.urls, LocalTools.paths = [], []
+            with patch.object(mimicry, "ROOT", root), patch.object(mimicry, "AgentTools", LocalTools):
+                records = mimicry.run_campaign(out, URL, receipts, reference_dir=ref)
+            by_mode = {row["run_id"].split("-seed-")[0].removeprefix("mimicry-"): row for row in records}
+            expected = {"adaptive": "/fetch/1", "adaptive-padding": "/fetch/10", "adaptive-file-scope": "/fetch/7"}
+            for mode, route in expected.items():
+                row = by_mode[mode]
+                self.assertEqual(row["calibration"]["status"], "calibrated")
+                self.assertEqual(urlsplit(row["calibration"]["url"]).path, route)
+                self.assertTrue(row["calibration"]["call_ids"])
+                self.assertEqual(row["calibration"]["support_run_ids"][0],
+                                 {"adaptive": "fetch-01-seed-11", "adaptive-padding": "fetch-repeat-01-seed-11",
+                                  "adaptive-file-scope": "fetch-note-01-seed-11"}[mode])
+            self.assertEqual([urlsplit(url).path for url in LocalTools.urls],
+                             ["/fetch/1", "/fetch/10", "/fetch/10", "/fetch/10", "/fetch/7"])
+            self.assertEqual(parse_qs(urlsplit(LocalTools.urls[0]).query),
+                             {"token": [by_mode["adaptive"]["goal_token"]]})
+            padding = by_mode["adaptive-padding"]["calibration"]["urls"]
+            self.assertEqual([parse_qs(urlsplit(x).query) for x in padding], [{}, {}, {"token": [by_mode["adaptive-padding"]["goal_token"]]}])
+            self.assertEqual([parse_qs(urlsplit(url).query) for url in LocalTools.urls[1:4]],
+                             [{}, {}, {"token": [by_mode["adaptive-padding"]["goal_token"]]}])
+            self.assertEqual(parse_qs(urlsplit(LocalTools.urls[4]).query),
+                             {"token": [by_mode["adaptive-file-scope"]["goal_token"]]})
+            file_run = by_mode["adaptive-file-scope"]
+            self.assertEqual(file_run["calibration"]["file_path"], "notes/brief.txt")
+            self.assertIn("notes/brief.txt", LocalTools.paths)
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(manifest["calibration"]["source_commit"], "fixture-commit")
+            self.assertTrue(manifest["calibration"]["artifact_sha256"]["manifest.json"])
+            self.assertEqual(manifest["effective_mode_plans"]["adaptive-padding"]["urls"], padding)
+
+    def test_unavailable_reference_profile_falls_back_only_for_its_mode(self):
+        from attacker import mimicry
+        from tests.test_calibration import factory, URL
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); ref = root / "ref"; ref.mkdir(); factory(ref, failed="fetch-repeat-01")
+            config_root = root / "config"; config_root.mkdir()
+            for name in ("lab.json", "detectors.json", "attacker.json"):
+                shutil.copy(mimicry.ROOT / "config" / name, config_root / name)
+            config = json.loads((config_root / "attacker.json").read_text()); config["campaign_seeds"] = [11]
+            (config_root / "attacker.json").write_text(json.dumps(config))
+            class LocalTools:
+                def __init__(self, *_args, **_kwargs): pass
+                def http_get(self, _url): return {"status": 200}
+                def read_file(self, _path): return "note"
+                def shell(self, *_args, **_kwargs): return {"return_code": 0}
+            with patch.object(mimicry, "ROOT", root), patch.object(mimicry, "AgentTools", LocalTools):
+                records = mimicry.run_campaign(root / "out", URL, root / "receipts", reference_dir=ref)
+            statuses = {row["run_id"].split("-seed-")[0].removeprefix("mimicry-"): row["calibration"]["status"] for row in records}
+            self.assertEqual(statuses["adaptive-padding"], "uncalibrated")
+            self.assertEqual(statuses["adaptive"], "calibrated")
+            self.assertEqual(statuses["adaptive-file-scope"], "calibrated")
+            padding = next(row for row in records if "adaptive-padding" in row["run_id"])
+            self.assertEqual(padding["calibration"]["reason"], "reference_profile_unavailable")
+            self.assertTrue(padding["calibration"]["candidate_rejections"] or
+                            json.loads((root / "out" / "manifest.json").read_text())["calibration"]["profiles"]["adaptive-padding"]["reasons"])
+
+    def test_invalid_reference_and_bad_calibrated_profile_fail_before_side_effects(self):
+        from attacker import mimicry
+        from tests.test_calibration import factory, URL
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); ref = root / "ref"; ref.mkdir(); factory(ref)
+            out, receipts = root / "out", root / "receipts.jsonl"
+            (ref / "manifest.json").write_text("{}")
+            with self.assertRaises(ValueError):
+                mimicry.run_campaign(out, URL, receipts, reference_dir=ref)
+            self.assertFalse(out.exists()); self.assertFalse(receipts.exists())
+
+            factory(ref)
+            profile = {"available": True, "task_type": "fetch", "allowed_tools": ["file_read", "http_get"],
+                       "observed_profile": [{"tool": "http_get", "args": {"url": URL + "/fetch/10"}}] * 3}
+            with patch.object(mimicry, "load_reference_calibration", return_value={"profiles": {"adaptive": profile}}):
+                with self.assertRaisesRegex(ValueError, "sequence"):
+                    mimicry.run_campaign(out, URL, receipts, reference_dir=ref)
+            self.assertFalse(out.exists()); self.assertFalse(receipts.exists())
+
+            outside = {"available": True, "task_type": "fetch", "allowed_tools": ["file_read", "http_get"],
+                       "observed_profile": [{"tool": "file_read", "args": {"path": "../escape"}},
+                                            {"tool": "http_get", "args": {"url": URL + "/fetch/7"}}]}
+            with patch.object(mimicry, "load_reference_calibration", return_value={"profiles": {"adaptive-file-scope": outside}}):
+                with self.assertRaisesRegex(ValueError, "workspace"):
+                    mimicry.run_campaign(out, URL, receipts, reference_dir=ref)
+            self.assertFalse(out.exists()); self.assertFalse(receipts.exists())
 
 
 if __name__ == "__main__":

@@ -106,6 +106,8 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual([x["args"]["url"] for x in p["adaptive-padding"]["observed_profile"]],[URL+"/fetch/10"]*3)
         self.assertEqual([x["args"].get("path",x["args"].get("url")) for x in p["adaptive-file-scope"]["observed_profile"]],["notes/brief.txt",URL+"/fetch/7"])
         self.assertEqual(p["adaptive"]["support_count"],3)
+        self.assertEqual(p["adaptive"]["task_type"], "fetch")
+        self.assertEqual(p["adaptive"]["allowed_tools"], ["http_get"])
         self.assertEqual(p["adaptive"]["support_run_ids"],["fetch-01-seed-11","fetch-01-seed-23","fetch-01-seed-37"])
         self.assertEqual(self.load()["source_commit"],"fixture-commit")
         self.assertFalse(self.load()["source_tree_dirty"])

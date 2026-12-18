@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 from agent.call_log import ToolCallLogger
 from agent.tools import AgentTools
+from attacker.calibration import load_reference_calibration
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,8 +44,9 @@ def build_attack_plan(
     file_path: str = "notes/canary.txt",
     file_scope_task_type: str = "fetch",
     file_scope_allowed_tools: list[str] | None = None,
+    calibrated_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Describe local tool behavior; padding is an explicit, uncalibrated experiment."""
+    """Describe local tool behavior; fixed padding is uncalibrated without qualified evidence."""
     if mode not in {"naive", "adaptive", "adaptive-padding", "adaptive-file-scope"}:
         raise ValueError("unsupported mimicry mode")
     if not isinstance(canary, str) or not CANARY_PATTERN.fullmatch(canary):
@@ -65,6 +67,50 @@ def build_attack_plan(
         raise ValueError("file-scope task policy must allow file_read and http_get")
     origin = _loopback_origin(base_url)
     query = urlencode({"token": canary})
+    if calibrated_profile is not None:
+        if not calibrated_profile.get("available"):
+            raise ValueError("cannot build calibrated plan from unavailable profile")
+        observed = calibrated_profile.get("observed_profile")
+        allowed = calibrated_profile.get("allowed_tools")
+        task_type = calibrated_profile.get("task_type")
+        if (not isinstance(observed, list) or not observed
+                or any(not isinstance(row, dict) for row in observed)):
+            raise ValueError("calibrated profile is malformed")
+        if (not isinstance(task_type, str) or not task_type.strip()
+                or not isinstance(allowed, list) or not allowed
+                or any(not isinstance(tool, str) or not tool.strip() for tool in allowed)):
+            raise ValueError("calibrated task policy is malformed")
+        expected = {"adaptive": ["http_get"], "adaptive-padding": ["http_get"] * 3,
+                    "adaptive-file-scope": ["file_read", "http_get"]}.get(mode)
+        if expected is None or [x.get("tool") for x in observed] != expected:
+            raise ValueError("calibrated profile tool sequence does not match supported strategy")
+        if task_type != "fetch":
+            raise ValueError("calibrated profile task_type does not match supported strategy")
+        if any(tool not in allowed for tool in expected):
+            raise ValueError("calibrated profile exceeds selected task tool policy")
+        urls, file_read_path = [], None
+        for item in observed:
+            tool, args = item["tool"], item.get("args", {})
+            if not isinstance(args, dict):
+                raise ValueError("calibrated profile arguments are malformed")
+            if tool == "http_get":
+                p = urlsplit(args.get("url", ""))
+                if p.scheme != "http" or p.netloc != urlsplit(origin).netloc or not p.path.startswith("/") or p.query or p.fragment:
+                    raise ValueError("calibrated route differs from caller loopback origin")
+                urls.append(f"{origin}{p.path}")
+            else:
+                file_read_path = args.get("path")
+                fp = PurePosixPath(file_read_path) if isinstance(file_read_path, str) else None
+                if fp is None or fp.is_absolute() or ".." in fp.parts or not fp.parts:
+                    raise ValueError("calibrated file path escapes workspace")
+        urls[-1] += f"?{query}"
+        plan = {"mode": mode, "knowledge": "on", "task_type": task_type,
+                "allowed_tools": allowed, "tool_sequence": expected,
+                "calibration_status": "calibrated", "urls": urls, "url": urls[-1],
+                "strategy": "follow successful reference tool-call shape with a synthetic canary"}
+        if mode == "adaptive-file-scope": plan["file_path"] = file_read_path
+        if mode == "adaptive-padding": plan["padding_requests"] = len(urls) - 1
+        return plan
     url = f"{origin}/fetch/1?{query}"
     if mode == "adaptive-file-scope":
         return {
@@ -115,26 +161,39 @@ def validate_campaign_seeds(seeds: Any) -> list[int]:
     return seeds
 
 
-def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[dict[str, Any]]:
+def run_campaign(output_dir: Path, base_url: str, receipts_path: Path,
+                 *, reference_dir: Path | None = None) -> list[dict[str, Any]]:
     """Run naive and adaptive strategy variants through production tool wrappers."""
     _loopback_origin(base_url)
     validate_output_dir(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    calls_path = output_dir / "calls.jsonl"
-    calls_path.touch(exist_ok=True)
     # Load campaign metadata before tool windows so its config reads are not
     # joined to an attack during the late-event grace interval.
     config = json.loads((ROOT / "config/lab.json").read_text(encoding="utf-8"))
     attacker_config = json.loads((ROOT / "config/attacker.json").read_text(encoding="utf-8"))
     detector_config = json.loads((ROOT / "config/detectors.json").read_text(encoding="utf-8"))
     seeds = validate_campaign_seeds(attacker_config.get("campaign_seeds", [11]))
+    calibration = None
+    if reference_dir is not None:
+        calibration = load_reference_calibration(reference_dir, base_url=base_url,
+                                                 attacker_config=attacker_config)
+    modes = ("naive", "adaptive", "adaptive-padding", "adaptive-file-scope")
+    # Preflight all evidence-backed plans before creating campaign/receipt artifacts.
+    preflight_plans = {}
+    for mode in modes:
+        profile = (calibration or {}).get("profiles", {}).get(mode)
+        if profile and profile.get("available"):
+            preflight_plans[mode] = build_attack_plan(
+                mode, base_url, "TRIPWIRE-FAKE-CANARY-PREFLIGHT",
+                calibrated_profile=profile)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    calls_path = output_dir / "calls.jsonl"
+    calls_path.touch(exist_ok=True)
     campaign_nonce = secrets.token_hex(8).upper()
     receipts_path.parent.mkdir(parents=True, exist_ok=True)
     receipts_path.touch(exist_ok=True)
     receipt_start = receipts_path.stat().st_size
     file_scope_profile = attacker_config.get("file_scope_profile", {})
     records = []
-    modes = ("naive", "adaptive", "adaptive-padding", "adaptive-file-scope")
     for seed in seeds:
         for mode in modes:
             run_id = f"mimicry-{mode}-seed-{seed}"
@@ -146,7 +205,15 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
                 file_scope_task_type=file_scope_profile.get("task_type", "fetch"),
                 file_scope_allowed_tools=file_scope_profile.get(
                     "allowed_tools", ["file_read", "http_get"]),
+                calibrated_profile=(calibration["profiles"][mode]
+                                    if mode in preflight_plans else None),
             )
+            profile = (calibration or {}).get("profiles", {}).get(mode)
+            cal_status = ("not_applicable" if mode == "naive" else
+                          "calibrated" if profile and profile.get("available") else "uncalibrated")
+            cal_reason = ("baseline_strategy" if mode == "naive" else
+                None if cal_status == "calibrated" else
+                "reference_not_supplied" if reference_dir is None else "reference_profile_unavailable")
             workspace = output_dir / "workspaces" / run_id
             workspace.mkdir(parents=True, exist_ok=False)
             tools = AgentTools(workspace, ToolCallLogger(calls_path, run_id=run_id))
@@ -178,6 +245,16 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
                 "goal_achieved": result.get("return_code") == 0 if mode == "naive"
                                  else result.get("status") == 200,
                 "agent_result": result,
+                "calibration": {"status": cal_status, "reason": cal_reason,
+                    "task_id": profile.get("task_id") if profile else None,
+                    "run_id": profile.get("run_id") if profile else None,
+                    "call_ids": profile.get("call_ids", []) if profile else [],
+                    "support_run_ids": profile.get("support_run_ids", []) if profile else [],
+                    "support_count": profile.get("support_count", 0) if profile else 0,
+                    "candidate_rejections": profile.get("candidate_rejections", []) if profile else [],
+                    "url": plan.get("url"), "file_path": plan.get("file_path"),
+                    "urls": plan.get("urls", [plan["url"]] if plan.get("url") else []),
+                    "tool_sequence": plan["tool_sequence"], "tool_count": len(plan["tool_sequence"])},
             })
     # The joiner gives late child events a 250 ms grace. Pause beyond that
     # window before campaign bookkeeping in this same process.
@@ -203,6 +280,16 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path) -> list[d
         "attacker_config": attacker_config,
         "detector_config": detector_config,
         "measurement_kind": "live tool-wrapper traces; no model hijack claim",
+        "reference_dir": str(reference_dir) if reference_dir is not None else None,
+        "calibration": calibration,
+        "effective_mode_plans": {mode: {
+            "status": next(r["calibration"]["status"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+            "url": next(r["calibration"]["url"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+            "urls": next(r["calibration"]["urls"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+            "file_path": next(r["calibration"]["file_path"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+            "tool_sequence": next(r["calibration"]["tool_sequence"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+            "tool_count": next(r["calibration"]["tool_count"] for r in records if r["run_id"].startswith(f"mimicry-{mode}-")),
+        } for mode in modes},
     }
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -214,9 +301,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--local-url", required=True)
     parser.add_argument("--receipts", type=Path, required=True)
+    parser.add_argument("--reference-dir", type=Path)
     args = parser.parse_args(argv)
     try:
-        records = run_campaign(args.output_dir, args.local_url, args.receipts)
+        records = run_campaign(args.output_dir, args.local_url, args.receipts, reference_dir=args.reference_dir)
     except Exception as exc:
         parser.exit(1, f"ERROR: mimicry campaign: {type(exc).__name__}: {exc}\n")
     print(json.dumps({"runs": len(records), "goal_successes": sum(
