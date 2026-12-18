@@ -35,9 +35,18 @@ cgroup.
 
 ## Verifier and ABI observations
 
-On the accepted guest, clang compiled the BPF object and libbpf loaded and
-attached all programs without a verifier rejection. No verifier constraint
-error was observed in this run. Reads from user memory use bounded
+An earlier accepted guest run showed clang compiling the BPF object and libbpf
+loading and attaching all programs without a verifier rejection. A later
+reproduction on Ubuntu 24.04 with kernel `6.8.0-146-generic` rejected
+`enter_write`: verifier instruction 206 read `*(u64 *)(r7 +8)` and reported
+`R7 invalid mem access 'scalar'`; libbpf returned `-13`. The `fd_is_socket`
+helper had read `fdt->fd` through a direct CO-RE field dereference before using
+it as a kernel pointer. The verifier treated that intermediate as a scalar.
+The helper now obtains the fd-array pointer with `BPF_CORE_READ(fdt, fd)`,
+checks it for null, and reads the selected entry with
+`bpf_probe_read_kernel`. Negative descriptors and descriptors at or above
+4096 remain unknown, and the tracer still records only descriptor metadata;
+it never reads write-buffer contents. Reads from user memory use bounded
 `bpf_probe_read_user_str`/`bpf_probe_read_user`; failed reads produce absent or
 empty metadata instead of dereferencing the pointer directly. The event uses a
 fixed-size ABI and a per-thread pending map to avoid dynamic allocation in BPF.

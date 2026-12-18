@@ -145,6 +145,7 @@ static __always_inline int fd_is_socket(__s32 fd)
     struct task_struct *task;
     struct files_struct *files;
     struct fdtable *fdt;
+    struct file **fd_array;
     struct file *file = NULL;
     struct inode *inode;
     umode_t mode = 0;
@@ -159,9 +160,12 @@ static __always_inline int fd_is_socket(__s32 fd)
     fdt = BPF_CORE_READ(files, fdt);
     if (!fdt || (__u32)fd >= BPF_CORE_READ(fdt, max_fds))
         return 0;
+    fd_array = BPF_CORE_READ(fdt, fd);
+    if (!fd_array)
+        return 0;
     /* The live max_fds check protects the table; the cap bounds the offset. */
     bpf_probe_read_kernel(&file, sizeof(file),
-                          (const char *)fdt->fd +
+                          (const char *)fd_array +
                           (__u32)fd * sizeof(file));
     if (!file)
         return 0;
