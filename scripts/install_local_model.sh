@@ -155,10 +155,10 @@ lock = {
 }
 Path(output).write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
-if (( record_lock )); then
+if (( record_lock )) && [[ ! -e $lock_path ]]; then
     install -m 0644 "$actual_lock" "$lock_path"
-    echo "Recorded local model lock: $lock_path"
-elif [[ ! -f $lock_path ]] || ! python3 - "$actual_lock" "$lock_path" <<'PY'
+    echo "Recorded initial local model lock: $lock_path"
+elif ! python3 - "$actual_lock" "$lock_path" <<'PY'
 import json
 import sys
 try:

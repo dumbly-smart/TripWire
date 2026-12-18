@@ -281,6 +281,18 @@ class ImageVerificationTests(unittest.TestCase):
                              '{"run_id":"one"}\n')
             self.assertFalse((root / "unapproved.txt").exists())
 
+    def test_guest_artifact_bundle_marks_only_completed_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vm.write_guest_artifacts(root, {"phase3-runs.jsonl": '{"partial":true}\n', "status": 1})
+            self.assertFalse((root / "COMPLETE.json").exists())
+            self.assertEqual((root / "phase3-runs.jsonl").read_text(), '{"partial":true}\n')
+
+            vm.write_guest_artifacts(root, {"phase3-runs.jsonl": '{"done":true}\n', "status": 0})
+            marker = json.loads((root / "COMPLETE.json").read_text())
+            self.assertEqual(marker["status"], 0)
+            self.assertIn("phase3-runs.jsonl", marker["artifacts"])
+
     def test_make_check_scopes_python_bytecode_cache_by_user(self):
         root = Path(__file__).resolve().parents[1]
         result = subprocess.run(

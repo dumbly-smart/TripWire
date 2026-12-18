@@ -74,6 +74,11 @@ def write_guest_artifacts(directory, files):
     for name in GUEST_ARTIFACT_NAMES:
         if name in files:
             (directory / name).write_text(files[name])
+    if files.get('status') == 0:
+        (directory / 'COMPLETE.json').write_text(json.dumps(
+            {'status': 0, 'artifacts': sorted(name for name in files
+                                             if name in GUEST_ARTIFACT_NAMES)},
+            indent=2, sort_keys=True) + '\n')
 
 
 def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7):
@@ -762,10 +767,14 @@ systemctl poweroff
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     command(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(base_disk), str(overlay), f'{disk_gib}G'])
+    run_id = overlay.stem
+    run_logs = VM / 'runs' / run_id
+    run_logs.mkdir(parents=True, exist_ok=False)
+    serial_path, qemu_log_path = run_logs / 'serial.log', run_logs / 'qemu.log'
     qemu_args = ['qemu-system-x86_64', *qemu_acceleration_args(options.qemu_accel),
             '-smp', '2', '-m', str(memory_mib),
             '-drive', f'file={overlay},if=virtio,format=qcow2', '-display', 'none',
-            '-serial', f'file:{VM / "serial.log"}', '-monitor', 'none',
+            '-serial', f'file:{serial_path}', '-monitor', 'none',
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0']
     qemu_args.extend(nocloud_seed_qemu_args(seed_iso))
     provenance = {'image_url': 'https://cloud-images.ubuntu.com/releases/noble/release-20260926/' + IMAGE,
@@ -787,9 +796,12 @@ systemctl poweroff
                   'phase6': options.phase6, 'phase7': options.phase7,
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()}
+    provenance['run_id'] = run_id
+    provenance['serial_log'] = str(serial_path.relative_to(ROOT))
+    provenance['qemu_log'] = str(qemu_log_path.relative_to(ROOT))
     write_provenance(VM, overlay, provenance)
     try:
-        with (VM / 'qemu.log').open('w') as log:
+        with qemu_log_path.open('w') as log:
             proc = subprocess.Popen(qemu_args, stdout=log, stderr=log)
             try:
                 deadline = time.monotonic() + options.timeout_seconds
@@ -801,7 +813,7 @@ systemctl poweroff
                         raise RuntimeError(f'guest exceeded {options.timeout_seconds} second limit')
                     time.sleep(2)
                 if proc.returncode:
-                    raise RuntimeError(f'QEMU exit {proc.returncode}; see data/vm/qemu.log')
+                    raise RuntimeError(f'QEMU exit {proc.returncode}; see {qemu_log_path.relative_to(ROOT)}')
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -813,14 +825,15 @@ systemctl poweroff
     finally:
         server.shutdown()
         server.server_close()
-    serial = (VM / 'serial.log').read_text(errors='replace')
+    serial = serial_path.read_text(errors='replace')
     result = decode_guest_result(serial)
-    write_guest_artifacts(VM, result['files'])
+    result['files']['status'] = result['status']
+    write_guest_artifacts(run_logs, result['files'])
     if 'phase3-model-lock.json' in result['files']:
         (ROOT / phase3_model_lock).write_text(result['files']['phase3-model-lock.json'])
     if 'phase5-model-lock.json' in result['files']:
         (ROOT / phase5_model_lock).write_text(result['files']['phase5-model-lock.json'])
-    print(f"Guest acceptance exit: {result['status']}; artifacts: {VM}", flush=True)
+    print(f"Guest acceptance exit: {result['status']}; artifacts: {run_logs}", flush=True)
     raise SystemExit(result['status'])
 
 

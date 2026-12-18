@@ -114,7 +114,7 @@ set -e
 
 sleep 1
 kill -INT "$tracer_pid"
-wait "$tracer_pid" || true
+wait "$tracer_pid"
 tracer_pid=
 kill "$sink_pid" 2>/dev/null || true
 wait "$sink_pid" 2>/dev/null || true
