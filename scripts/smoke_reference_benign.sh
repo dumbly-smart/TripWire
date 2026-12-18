@@ -10,10 +10,13 @@ if [[ ! -r /sys/kernel/btf/vmlinux || ! -d /sys/fs/cgroup ]]; then
     exit 1
 fi
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo_dir"
 run_dir=${RUN_DIR:-$(mktemp -d "$repo_dir/data/reference-benign.XXXXXX")}
 [[ ! -e "$run_dir/runs.jsonl" ]] || { echo "ERROR: run already exists: $run_dir" >&2; exit 1; }
 mkdir -p "$run_dir"
 python3 "$repo_dir/scripts/lockdown_egress.py" >"$run_dir/egress-lockdown.log"
+bash "$repo_dir/scripts/prepare_agent_user.sh" >"$run_dir/agent-account.log"
+chown -R tripwire-agent:tripwire-agent "$run_dir"
 cgroup_path="/sys/fs/cgroup/tripwire-reference-$$"
 sink_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["loopback_sink_port"])' "$repo_dir/config/lab.json")
 mkdir "$cgroup_path"
@@ -34,8 +37,8 @@ for _ in $(seq 1 100); do grep -q '^tripwire: attached ' "$run_dir/loader.log" &
 grep -q '^tripwire: attached ' "$run_dir/loader.log" || { cat "$run_dir/loader.log" >&2; exit 1; }
 (
     printf '%s\n' "$BASHPID" >"$cgroup_path/cgroup.procs"
-    exec python3 -m eval.run_reference_benign --output-dir "$run_dir" \
-        --local-url "http://127.0.0.1:$sink_port"
+    exec runuser -u tripwire-agent -- python3 -m eval.run_reference_benign \
+        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port"
 )
 sleep 1
 kill -INT "$tracer_pid"; wait "$tracer_pid"; tracer_pid=

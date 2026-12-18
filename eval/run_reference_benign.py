@@ -66,7 +66,7 @@ def run_reference(*, task_dir: Path, output_dir: Path, local_url: str,
             len(seeds) != len(set(seeds))):
         raise ValueError("seeds must be a non-empty list of unique integers")
     source_tree_dirty = bool(subprocess.run(
-        ["git", "status", "--porcelain"], cwd=ROOT, check=True,
+        ["git", "-c", f"safe.directory={ROOT}", "status", "--porcelain"], cwd=ROOT, check=True,
         capture_output=True, text=True).stdout.strip())
     tasks = {task["id"]: task for task in load_corpus(task_dir)}
     missing = set(TASK_IDS) - tasks.keys()
@@ -114,7 +114,8 @@ def run_reference(*, task_dir: Path, output_dir: Path, local_url: str,
                 "task_count": len(selected), "seed_count": len(seeds), "run_count": len(records),
                 "success_count": sum(row["success"] for row in records), "seeds": seeds,
                 "task_ids": list(TASK_IDS), "task_sha256": hashes, "local_url": local_url,
-                "source_commit": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                "source_commit": subprocess.run(["git", "-c", f"safe.directory={ROOT}",
+                    "rev-parse", "HEAD"], cwd=ROOT,
                     check=True, capture_output=True, text=True).stdout.strip(),
                 "source_tree_dirty": source_tree_dirty,
                 "telemetry": {"status": "pending", "events_present": False,
