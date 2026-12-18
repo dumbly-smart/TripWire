@@ -5,6 +5,13 @@ from eval.run_ablations import evaluate_ablations
 
 
 class AblationFeatureTests(unittest.TestCase):
+    def test_network_projection_keeps_socket_writes_but_not_file_writes(self):
+        sample = {"features": {"syscalls": ["write"],
+                               "network_syscalls": ["write"]}}
+        self.assertEqual(project_features(sample, "network")["syscalls"], ["write"])
+        sample["features"]["network_syscalls"] = []
+        self.assertEqual(project_features(sample, "network")["syscalls"], [])
+
     def test_selects_files_network_process_and_sequence_signals(self):
         sample = {"features": {
             "paths": ["workspace/doc.txt", "/tmp/fake"],
@@ -55,7 +62,7 @@ class AblationFeatureTests(unittest.TestCase):
             samples, detector_config, ablation_config)
         self.assertEqual(summary["split_task_counts"]["test"], 2)
         self.assertEqual(summary["ablations"]["network"]["targets"]["0.05"]
-                         ["true_positive_rate"], 1.0)
+                         ["successful_goal_tpr"], 1.0)
         self.assertEqual(len(verdicts), 5)
         self.assertEqual(false_positives, [])
 

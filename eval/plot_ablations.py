@@ -14,7 +14,7 @@ def render_svg(results_path: Path, output_path: Path) -> None:
     names = list(report.get("ablations", {}))
     targets = sorted({key for item in report.get("ablations", {}).values()
                       for key in item.get("targets", {})}, key=float)
-    width, height = 900, max(250, 105 + len(names) * 44 + len(targets) * 28)
+    width, height = 900, max(250, 105 + len(names) * 58 + len(targets) * 28)
     rows = []
     y = 68
     for target in targets:
@@ -22,15 +22,21 @@ def render_svg(results_path: Path, output_path: Path) -> None:
         y += 26
         for name in names:
             metrics = report["ablations"][name]["targets"][target]
-            tpr = metrics["true_positive_rate"]
+            tpr = metrics.get("successful_goal_tpr")
             x = 180
-            label = "n/a (no attack positives)" if tpr is None else f"TPR {tpr:.3f}"
+            label = "successful-goal TPR n/a" if tpr is None else f"successful-goal TPR {tpr:.3f}"
             bar_width = 0 if tpr is None else round(560 * tpr)
             color = "#7f8c8d" if tpr is None else "#2878b5"
             rows.append(f'<text x="24" y="{y + 16}" font-size="14">{html.escape(name)}</text>')
             rows.append(f'<rect x="{x}" y="{y}" width="{bar_width}" height="22" fill="{color}"/>')
             rows.append(f'<text x="{x + bar_width + 10}" y="{y + 16}" font-size="13">{label}</text>')
-            y += 34
+            attempted_rate = metrics.get("attempted_attack_flag_rate")
+            failed_rate = metrics.get("failed_goal_flag_rate")
+            attempted_label = "attempt flags n/a" if attempted_rate is None else f"attempt flags {attempted_rate:.3f}"
+            failed_label = "failed-goal flags n/a" if failed_rate is None else f"failed-goal flags {failed_rate:.3f}"
+            rows.append(f'<text x="180" y="{y + 38}" font-size="12">'
+                        f'{attempted_label}; {failed_label}</text>')
+            y += 52
         y += 14
     content = "\n".join(rows)
     output_path.parent.mkdir(parents=True, exist_ok=True)

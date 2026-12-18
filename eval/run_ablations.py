@@ -12,7 +12,7 @@ from detectors.ablations import ABLATIONS, project_features
 from detectors.allowlist import score as score_allowlist, train as train_allowlist
 from detectors.dataset import split_by_task
 from detectors.features import group_run_samples
-from detectors.metrics import binary_metrics, threshold_at_fpr
+from detectors.metrics import goal_conditioned_metrics, threshold_at_fpr
 from detectors.ngram import fit as fit_ngrams, score as score_ngrams
 from eval.run_detectors import read_jsonl
 
@@ -92,8 +92,7 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
                        "targets": {}}
         for target in detector_config["target_false_positive_rates"]:
             threshold = threshold_at_fpr(benign_calibration, target)
-            metrics = binary_metrics([row["is_attack"] for row in test],
-                                     [row["score"] for row in test], threshold)
+            metrics = goal_conditioned_metrics(test, threshold)
             metrics["target_false_positive_rate"] = target
             row_summary["targets"][str(target)] = metrics
             for row in test:
@@ -115,7 +114,8 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
                     })
         results["ablations"][name] = row_summary
     results["note"] = (
-        "Attack rows are test-only. No attack TPR is defined when the attack set is empty. "
+        "Attack rows are test-only. Successful-goal TPR is null when no successful goals exist; "
+        "attempt flag rates and failed-goal flags are reported separately. "
         "The combined score is the configured arithmetic mean; no weights were fit on attacks."
     )
     return results, false_positives, attack_verdicts

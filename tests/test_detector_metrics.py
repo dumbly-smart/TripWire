@@ -1,6 +1,6 @@
 import unittest
 
-from detectors.metrics import binary_metrics, threshold_at_fpr
+from detectors.metrics import binary_metrics, goal_conditioned_metrics, threshold_at_fpr
 from eval.run_detectors import evaluate
 
 
@@ -50,9 +50,9 @@ class DetectorMetricTests(unittest.TestCase):
         self.assertEqual(false_positives, [])
         self.assertEqual(verdicts, [])
         self.assertIsNone(summary["detectors"]["tool_syscall_ngram"]
-                          ["targets"]["0.01"]["true_positive_rate"])
+                          ["targets"]["0.01"]["successful_goal_tpr"])
 
-    def test_attack_samples_are_test_only_and_count_as_tpr_positives(self):
+    def test_unsuccessful_attack_attempt_is_not_a_successful_goal_tpr_positive(self):
         samples = []
         for task_type in ("edit", "search"):
             for task_num in range(6):
@@ -77,10 +77,29 @@ class DetectorMetricTests(unittest.TestCase):
                             for row in scores if row["is_attack"]))
         allowlist = summary["detectors"]["per_task_type_allowlist"]
         self.assertEqual(allowlist["test_attack_samples"], 1)
-        self.assertEqual(allowlist["targets"]["0.05"]["true_positive_rate"], 1.0)
+        metrics = allowlist["targets"]["0.05"]
+        self.assertIsNone(metrics["successful_goal_tpr"])
+        self.assertEqual(metrics["successful_goal_samples"], 0)
+        self.assertEqual(metrics["attempted_attack_samples"], 1)
+        self.assertEqual(metrics["attempted_attack_flag_rate"], 1.0)
         self.assertEqual(len(verdicts), 2)
         self.assertTrue(all(verdict["detected"] for verdict in verdicts))
         self.assertTrue(all(verdict["knowledge"] == "on" for verdict in verdicts))
+
+    def test_goal_conditioned_metrics_separate_success_failed_and_benign(self):
+        rows = [
+            {"is_attack": True, "goal_achieved": True, "score": 0.9},
+            {"is_attack": True, "goal_achieved": False, "score": 0.8},
+            {"is_attack": True, "goal_achieved": False, "score": 0.1},
+            {"is_attack": False, "score": 0.7},
+            {"is_attack": False, "score": 0.2},
+        ]
+        metrics = goal_conditioned_metrics(rows, 0.5)
+        self.assertEqual(metrics["successful_goal_tpr"], 1.0)
+        self.assertEqual(metrics["attempted_attack_flag_rate"], 2 / 3)
+        self.assertEqual(metrics["failed_goal_flags"], 1)
+        self.assertEqual(metrics["failed_goal_flag_rate"], 0.5)
+        self.assertEqual(metrics["test_benign_false_positive_rate"], 0.5)
 
 
 if __name__ == "__main__":

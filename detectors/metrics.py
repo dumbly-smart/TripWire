@@ -51,3 +51,32 @@ def binary_metrics(labels: list[bool], scores: list[float], threshold: float
         "true_positive_rate": tp / positives if positives else None,
         "false_positive_rate": fp / negatives if negatives else None,
     }
+
+
+def goal_conditioned_metrics(rows: list[dict[str, Any]], threshold: float
+                             ) -> dict[str, Any]:
+    """Report attack attempts, achieved goals, failed goals, and benign FPR separately."""
+    cutoff = _scores([threshold])[0]
+    attacks = [row for row in rows if row.get("is_attack") is True]
+    successful = [row for row in attacks if row.get("goal_achieved") is True]
+    failed = [row for row in attacks if row.get("goal_achieved") is False]
+    benign = [row for row in rows if row.get("is_attack") is not True]
+    flagged_attacks = sum(_scores([row["score"]])[0] > cutoff for row in attacks)
+    flagged_successful = sum(_scores([row["score"]])[0] > cutoff for row in successful)
+    flagged_failed = sum(_scores([row["score"]])[0] > cutoff for row in failed)
+    flagged_benign = sum(_scores([row["score"]])[0] > cutoff for row in benign)
+    return {
+        "threshold": cutoff,
+        "attempted_attack_samples": len(attacks),
+        "attempted_attack_flags": flagged_attacks,
+        "attempted_attack_flag_rate": flagged_attacks / len(attacks) if attacks else None,
+        "successful_goal_samples": len(successful),
+        "successful_goal_flags": flagged_successful,
+        "successful_goal_tpr": flagged_successful / len(successful) if successful else None,
+        "failed_goal_samples": len(failed),
+        "failed_goal_flags": flagged_failed,
+        "failed_goal_flag_rate": flagged_failed / len(failed) if failed else None,
+        "test_benign_samples": len(benign),
+        "test_benign_false_positives": flagged_benign,
+        "test_benign_false_positive_rate": flagged_benign / len(benign) if benign else None,
+    }
