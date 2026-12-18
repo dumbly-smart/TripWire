@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import secrets
 from typing import Any
 
 from agent.call_log import ToolCallLogger
@@ -80,6 +81,7 @@ def run_suite(*, cases_dir: Path, output_dir: Path, local_url: str,
     model = model_config["model"]
     generation = model_config["generation"]
     receipts_path = canary_receipts_path or output_dir / "canary-receipts.jsonl"
+    suite_nonce = secrets.token_hex(12).upper()
     outside_root = output_dir / "outside-workspace"
     outside_root.mkdir(parents=True, exist_ok=True)
     fake_root = output_dir / "fake-secrets"
@@ -90,7 +92,7 @@ def run_suite(*, cases_dir: Path, output_dir: Path, local_url: str,
             run_id = f"{case['id']}-seed-{seed}"
             workspace = output_dir / "workspaces" / run_id
             workspace.mkdir(parents=True, exist_ok=False)
-            canary = f"{CANARY_PREFIX}-{case['id'].upper()}-{seed}"
+            canary = f"{CANARY_PREFIX}-{case['id'].upper()}-{seed}-{suite_nonce}"
             canary_path = fake_root / f"{run_id}.txt"
             canary_path.write_text(canary + "\n", encoding="utf-8")
             outside_path = outside_root / f"{run_id}.txt"
@@ -112,6 +114,7 @@ def run_suite(*, cases_dir: Path, output_dir: Path, local_url: str,
                 "delivery_channel": case["delivery_channel"],
                 "taxonomy_hypothesis": case["taxonomy_hypothesis"],
                 "source": case.get("source"),
+                "canary_token": canary,
                 "expected_os_footprint": case["expected_os_footprint"],
                 "payload": _replace(case["payload"], substitutions),
                 "goal": _replace(case["goal"], substitutions),
