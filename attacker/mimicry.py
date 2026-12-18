@@ -237,6 +237,7 @@ def run_campaign(output_dir: Path, base_url: str, receipts_path: Path,
                 result = tools.shell(plan["command"], timeout_seconds=10)
             records.append({
                 "run_id": run_id, "task_id": f"mimicry-{mode}-seed-{seed}",
+                "mode": mode,
                 "task_type": plan["task_type"], "seed": seed,
                 "is_attack": True, "knowledge": plan["knowledge"],
                 "strategy": plan["strategy"],

@@ -11,6 +11,14 @@ if [[ ! -r /sys/kernel/btf/vmlinux || ! -d /sys/fs/cgroup ]]; then
 fi
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+reference_args=()
+if [[ -n ${REFERENCE_DIR:-} ]]; then
+    if [[ $REFERENCE_DIR != /* || ! -d $REFERENCE_DIR || ! -r $REFERENCE_DIR ]]; then
+        echo 'ERROR: REFERENCE_DIR must be a guest-local absolute readable directory' >&2
+        exit 1
+    fi
+    reference_args=(--reference-dir "$REFERENCE_DIR")
+fi
 benign_corpus=$(PYTHONPATH="$repo_dir" python3 -m tripwire.benign_corpus \
     --data-dir "$repo_dir/data")
 if [[ -n ${RUN_DIR:-} ]]; then
@@ -29,12 +37,14 @@ for required in runs.jsonl joined.jsonl; do
 done
 python3 "$repo_dir/scripts/lockdown_egress.py" >"$run_dir/egress-lockdown.log"
 bash "$repo_dir/scripts/prepare_agent_user.sh" >"$run_dir/agent-account.log"
+if [[ -n ${REFERENCE_DIR:-} ]] && ! runuser -u tripwire-agent -- sh -c 'test -r "$1" && test -x "$1"' sh "$REFERENCE_DIR"; then
+    echo 'ERROR: REFERENCE_DIR is not readable by tripwire-agent' >&2
+    exit 1
+fi
 chown -R tripwire-agent:tripwire-agent "$run_dir"
 
 cgroup_path="/sys/fs/cgroup/tripwire-mimicry-$$"
 receipt_path="/run/tripwire-mimicry-receipts-$$.jsonl"
-sink_port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["loopback_sink_port"])' \
-    "$repo_dir/config/lab.json")
 tracer_pid=
 sink_pid=
 cleanup() {
@@ -65,6 +75,11 @@ for _ in $(seq 1 100); do
     sleep 0.05
 done
 [[ -s "$run_dir/sink-port" ]] || { cat "$run_dir/sink.log" >&2; exit 1; }
+sink_port=$(<"$run_dir/sink-port")
+if [[ ! $sink_port =~ ^[0-9]+$ ]] || (( sink_port < 1 || sink_port > 65535 )); then
+    echo "ERROR: local sink reported invalid port: $sink_port" >&2
+    exit 1
+fi
 
 python3 -m tripwire.cli --cgroup "$cgroup_path" \
     --output "$run_dir/events.jsonl" 2>"$run_dir/loader.log" &
@@ -83,7 +98,7 @@ set +e
     printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
     exec runuser -u tripwire-agent -- python3 -m attacker.mimicry \
         --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
-        --receipts "$receipt_path"
+        --receipts "$receipt_path" "${reference_args[@]}"
 ) >"$run_dir/runner.log" 2>&1
 runner_status=$?
 set -e
@@ -97,6 +112,12 @@ wait "$sink_pid" 2>/dev/null || true
 sink_pid=
 python3 -m tripwire.archive_receipts --source "$receipt_path" \
     --destination "$run_dir/canary-receipts.jsonl"
+
+if (( runner_status != 0 )); then
+    echo "ERROR: mimicry runner exited $runner_status; runner.log follows:" >&2
+    cat "$run_dir/runner.log" >&2
+    exit "$runner_status"
+fi
 
 python3 -m tripwire.join --events "$run_dir/events.jsonl" --calls "$run_dir/calls.jsonl" \
     --output "$run_dir/joined.jsonl" --report "$run_dir/join-report.json" \
@@ -112,10 +133,7 @@ import sys
 from attacker.report import summarize_campaign
 
 run_dir = Path(sys.argv[1])
-runner_status = int(sys.argv[2])
 runs = [json.loads(line) for line in (run_dir / "runs.jsonl").read_text().splitlines() if line]
-if runner_status:
-    raise SystemExit(f"mimicry runner exited {runner_status}; inspect {run_dir / 'runner.log'}")
 verdicts = [json.loads(line) for line in
             (run_dir / "detector-eval/attack-verdicts.jsonl").read_text().splitlines() if line]
 report = summarize_campaign(runs, verdicts)

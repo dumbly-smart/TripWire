@@ -61,6 +61,78 @@ class MimicryReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown run"):
             summarize_campaign([], [verdict])
 
+    def test_calibration_statuses_are_reported_per_run_and_strategy(self):
+        runs = [
+            {"run_id": "a1", "strategy": "adaptive", "goal_achieved": True,
+             "calibration": {"status": "calibrated", "reason": "qualified reference",
+                             "support_count": 3}},
+            {"run_id": "a2", "strategy": "adaptive", "goal_achieved": False,
+             "calibration": {"status": "uncalibrated", "reason": "no evidence",
+                             "support_count": 0}},
+            {"run_id": "n1", "strategy": "naive", "goal_achieved": True,
+             "calibration": {"status": "not_applicable", "reason": "naive baseline",
+                             "support_count": 0}},
+        ]
+        verdicts = [{"run_id": run["run_id"], "detector": "d", "target_false_positive_rate": 0.1,
+                     "detected": True} for run in runs]
+
+        report = summarize_campaign(runs, verdicts)
+
+        self.assertEqual(report["by_strategy"]["a1"]["calibration_status"], "calibrated")
+        self.assertEqual(report["by_strategy"]["a1"]["calibration_support_count"], 3)
+        self.assertEqual(report["by_strategy"]["a2"]["calibration_reason"], "no evidence")
+        self.assertEqual(report["strategy_totals"]["adaptive"]["calibration_status_counts"],
+                         {"calibrated": 1, "uncalibrated": 1})
+        self.assertEqual(report["strategy_totals"]["naive"]["calibration_status_counts"],
+                         {"not_applicable": 1})
+        self.assertEqual(report["goal_successes"], 2)
+        self.assertEqual(report["by_strategy"]["a1"]["detectors"]["d@FPR=0.1"],
+                         {"detected": 1, "runs": 1, "detection_rate": 1.0})
+
+    def test_legacy_run_without_calibration_is_uncalibrated(self):
+        report = summarize_campaign([{"run_id": "old", "strategy": "adaptive",
+                                      "goal_achieved": True}], [])
+        row = report["by_strategy"]["old"]
+        self.assertEqual(row["calibration_status"], "uncalibrated")
+        self.assertIn("legacy", row["calibration_reason"])
+        self.assertEqual(row["calibration_support_count"], 0)
+        self.assertEqual(report["strategy_totals"]["adaptive"]["calibration_status_counts"],
+                         {"uncalibrated": 1})
+
+    def test_malformed_explicit_calibration_status_is_rejected(self):
+        for calibration in ({"status": "maybe", "reason": "x", "support_count": 1},
+                            {"reason": "missing status", "support_count": 1}):
+            with self.subTest(calibration=calibration), self.assertRaisesRegex(ValueError, "calibration status"):
+                summarize_campaign([{"run_id": "bad", "strategy": "adaptive",
+                                     "calibration": calibration}], [])
+
+    def test_calibrated_run_accepts_none_reason_from_campaign_runner(self):
+        report = summarize_campaign([{
+            "run_id": "calibrated-run", "strategy": "adaptive",
+            "calibration": {"status": "calibrated", "reason": None, "support_count": 3},
+        }], [])
+        row = report["by_strategy"]["calibrated-run"]
+        self.assertEqual(row["calibration_status"], "calibrated")
+        self.assertEqual(row["calibration_reason"], "")
+        self.assertEqual(row["calibration_support_count"], 3)
+
+    def test_modes_with_same_strategy_description_keep_separate_totals(self):
+        description = "follow successful reference tool-call shape"
+        runs = [
+            {"run_id": "adaptive-1", "mode": "adaptive", "strategy": description,
+             "calibration": {"status": "calibrated", "reason": None, "support_count": 3}},
+            {"run_id": "padding-1", "mode": "adaptive-padding", "strategy": description,
+             "calibration": {"status": "uncalibrated", "reason": "no evidence", "support_count": 0}},
+        ]
+
+        report = summarize_campaign(runs, [])
+
+        self.assertEqual(report["by_strategy"]["adaptive-1"]["mode"], "adaptive")
+        self.assertEqual(report["strategy_totals"]["adaptive"]["calibration_status_counts"],
+                         {"calibrated": 1})
+        self.assertEqual(report["strategy_totals"]["adaptive-padding"]["calibration_status_counts"],
+                         {"uncalibrated": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
