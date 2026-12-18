@@ -264,10 +264,10 @@ term promises future invariance. Repeated seeds from the same task stay in one
 train/calibration/test partition so similar task content does not leak across
 the evaluation boundary.
 
-The present repository has 34 benign task definitions. The historical corpus
-contains 30 tasks times three seeds. Four tasks were added later to form better
-matched fetch sequences. Until a fresh corpus is collected, those task
-definitions are not observed benign evidence.
+The dated 2026-11-01 KVM corpus contains 34 benign task definitions × three
+seeds (102 attempts), as summarized in §12. The task definitions describe
+intended work; the corpus records attempts and measured outcomes, so the
+presence of matched fetch tasks does not mean their sequences succeeded.
 
 ## 8. Detector logic
 
@@ -365,6 +365,27 @@ Start at the run manifest to identify model, task and detector configs. Then:
    hypothesis alone.
 
 ## 12. Current evidence and its limits
+
+### Reference and positive-control runs
+
+`reference_benign` is a deterministic reference workflow: seven scripted
+tasks × the default three seeds, using the actual ReAct wrappers and call
+logger but no model. The adaptive loader selectors `fetch-01`,
+`fetch-repeat-01`, and `fetch-note-01` map to the ordinary fetch, repeated
+fetch, and file-plus-fetch profiles. A profile is supported only by a
+successful task row with the expected tool sequence and matching joined guest
+evidence (loopback `connect`, and workspace `openat` for the file profile).
+The loader preserves candidate rejection reasons and provenance; missing
+feature evidence leaves a profile unavailable. It does not invent a calibrated
+profile when evidence is absent. The bundle must include the guest event stream
+and recomputed join, even when attribution is poor or some events were dropped.
+
+`positive_control` separately checks that scripted actions can satisfy goal
+predicates, such as producing a fake-canary receipt. Its records use a distinct
+run kind and do not count as model attack outcomes. These workflows and their
+bundles have **not yet passed guest acceptance**. Calibration is not connected
+end to end to the attacker runtime; the loader currently validates and returns
+profiles, while integration remains future work.
 
 The latest infrastructure acceptance is a fresh 2026-12-18 KVM overlay from
 the provisioned Ubuntu 24.04 base, source commit `04b9842`. `make check`, 219

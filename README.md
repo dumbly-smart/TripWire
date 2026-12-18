@@ -6,10 +6,19 @@ agent's tool calls, traces selected kernel events with eBPF (extended Berkeley
 Packet Filter), correlates the two streams, and evaluates small behavior-based
 detectors against ordinary tasks and controlled attacks on the agent.
 
+For a beginner-friendly walkthrough of the components, evidence, and limits,
+see [Tripwire, explained](explanation.md).
+
 The research question is narrow: when untrusted text tries to redirect an
 agent, which resulting actions can an operating-system (OS) monitor observe, and
 which can look like normal work? Tripwire records and scores behavior; it does
 not block actions.
+
+For example, an ordinary local HTTP GET and a GET that retrieves a fake canary
+can look alike in OS `connect` metadata: the trace does not include the URL
+path, query, or response payload. A goal receipt from the local sink and the
+detector score are separate evidence about the result and the observed
+behavior.
 
 A **tool-using agent** asks a language model what to do, runs an allowed tool
 such as a file reader or shell, then gives the result back to the model. This
@@ -162,7 +171,9 @@ injection campaign.
   does not enter the model corpus or its detector train/calibration/test
   splits. Its manifest starts with telemetry `pending`; reference traces are
   unavailable until a disposable guest captures real eBPF events, joins them
-  to calls, and records that telemetry.
+  to calls, and records that telemetry. It is intended to calibrate adaptive
+  mimicry profiles, which requires those joined guest traces; see [the
+  calibration explanation](explanation.md#reference-and-positive-control-runs).
 - A **positive control** deliberately follows a scripted action expected to
   satisfy one of the seven injection goal predicates. It checks that goal
   evidence can be recognized, including local canary receipts and a successful
