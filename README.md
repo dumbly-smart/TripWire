@@ -14,6 +14,17 @@ successful benign sequence. All injection taxonomy labels remain pending. See
 `reports.md` and the Phase 3–8 notes for exact counts and limitations. A
 blank-VM end-to-end reproduction remains open.
 
+Latest infrastructure acceptance: source commit `04b9842` passed on
+2026-12-18 in a fresh KVM overlay from the provisioned Ubuntu 24.04 base.
+`make check`, all 219 Python tests, BPF verifier loading, and the Phase 1–2
+smokes passed. Phase 2 still orphaned 1,776/2,204 behavioral events
+(80.5808%), so join attribution remains a major limitation. This run did not
+rerun Phases 3–7; the corpus and campaign figures above remain dated results
+from their documented runs. See the
+[2026-12-18 acceptance record](docs/notes/phase0-2-guest-acceptance-20261218.txt).
+The Arch launcher is not a valid substitute for this check: its host toolchain
+lacks clang-18 and bpftool. This acceptance used the disposable Ubuntu guest.
+
 All experiments belong in a throwaway guest you control, using fake secrets and
 local sinks. Never mount host home directories or pass through host credentials.
 
@@ -122,7 +133,7 @@ The smoke test uses a temporary cgroup and a TCP listener bound only to
 `127.0.0.1`. It validates the stream and prints its event/drop summary. A
 reviewable trace sample is at [data/samples/phase1-smoke.jsonl](data/samples/phase1-smoke.jsonl).
 See [Phase 1 learning and limits](docs/notes/phase1.md) and the
-[guest acceptance record](docs/notes/phase1-guest-acceptance.txt).
+[latest guest acceptance record](docs/notes/phase0-2-guest-acceptance-20261218.txt).
 
 ## Phase 2 tool-call correlation
 
@@ -244,6 +255,10 @@ see [Phase 8 notes](docs/notes/phase8.md).
 
 
 ## Phase 0 acceptance
+
+The latest Phase 0–2 infrastructure acceptance passed on 2026-12-18; see the
+[dated record](docs/notes/phase0-2-guest-acceptance-20261218.txt). Earlier
+acceptance records below remain historical.
 
 Passed in the disposable QEMU/KVM guest on 2026-10-22: setup, kernel reboot,
 repeated setup, `make check`, and 10 tests. See the

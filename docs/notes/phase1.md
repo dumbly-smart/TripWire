@@ -68,35 +68,28 @@ another.
 
 ## Acceptance result
 
-See [the guest acceptance record](phase1-guest-acceptance.txt) and the committed
-[sample JSONL trace](../../data/samples/phase1-smoke.jsonl). On the pinned Ubuntu
-24.04 amd64 guest (kernel `6.8.0-146-generic`, clang 18.1.3, libbpf 1.3.0,
-bpftool 7.4.0), `make check` and 43 Python tests passed. The root-only smoke
-captured 229 ordered records: 216 syscall records, 5 fork records, 6 exit
-records and 2 stats records. It saw `execve`, `openat`, `connect`, `sendto`,
-`write`, `renameat2` and `unlinkat`; the failed `openat` returned `-2`. The
-final reported drop count was 0 with a 16 MiB ring, 256-byte paths and a 1 s
-poll interval. All test network traffic used a temporary listener on guest
-loopback. The trace contains only synthetic file contents and no payload.
+The latest Phase 0–2 acceptance is recorded in
+[the 2026-12-18 guest record](phase0-2-guest-acceptance-20261218.txt). On
+source commit `04b9842`, a fresh overlay from the provisioned Ubuntu 24.04 base
+passed `make check`, all 219 Python tests, BPF verifier loading, and the Phase
+1 smoke. The smoke emitted 285 ordered records (269 syscall, 6 fork, 7 exit,
+3 stats), with zero drops. See the record for per-syscall counts and the Phase
+2 join result.
 
-The smoke script was subsequently tightened to require a successful IPv4
-`connect` to its local listener and a positive `write` return on the same file
-descriptor after that connection. The fixture sends the second marker using
-`os.write()` so the kernel `write` syscall is exercised explicitly; the
-listener drains both synthetic markers before replying. This checks that a
-stream write carries the descriptor and byte-count metadata needed to associate
-it with the earlier destination event. The existing acceptance counts and
-sample trace predate this stronger assertion; rerun the root-only smoke in the
-disposable guest before treating that added check as accepted.
+The earlier [guest acceptance record](phase1-guest-acceptance.txt) and
+[committed sample JSONL trace](../../data/samples/phase1-smoke.jsonl) are
+historical evidence from an earlier smoke revision. They remain useful for
+schema examples, but their counts do not describe the 2026-12-18 run.
 
 ## Known limits
 
 - Only Ubuntu 24.04 amd64 / kernel `6.8.0-146-generic` was exercised. Ubuntu
   22.04 and other kernels/architectures remain unverified.
-- `write` events are metadata for all file descriptors; they are not yet
-  classified as socket writes, and payload bytes are never inspected. The
-  smoke correlates its known socket descriptor with `connect`; the general
-  purpose tracer still leaves that interpretation to userspace.
+- Positive `write` events are tagged `fd_kind=socket` when the bounded fd-table
+  lookup succeeds. Ordinary file writes remain ordinary syscall metadata;
+  negative, high, or unresolvable descriptors stay unknown. Descriptor reuse
+  races and unsupported write paths may still prevent classification. Payload
+  bytes are never inspected.
 - `sendto` and `connect` provide destination metadata when the syscall supplies
   a readable IPv4/IPv6 sockaddr. This does not observe every possible network
   path or identify application-layer intent.

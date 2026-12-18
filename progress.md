@@ -8,9 +8,9 @@ acceptance criterion is met.
 
 | Phase | Implementation | Evidence / acceptance status |
 |---|---|---|
-| 0 — scaffold and environment | VM setup, environment checks, pinned lock and reproduction entry point exist. | Fresh KVM acceptance on 2026-11-01: `make check`, all 193 tests, BPF smoke, and ten-task agent/join smoke passed. |
-| 1 — eBPF tracer | CO-RE tracepoint programs, cgroup filter, ring buffer, loader, JSON events and loss stats exist. | Fresh smoke emitted 231 records with zero drops and passed the connected TCP socket `write` assertion. |
-| 2 — correlation | Tool-call JSONL, process ancestry join, 250 ms late-event grace, and orphan/ambiguous reporting exist. | Ten-task smoke assigned 428/2,206 behavioral events; 1,778 were orphaned (80.60%), with zero ambiguous events. Joining quality remains a major limitation. |
+| 0 — scaffold and environment | VM setup, environment checks, pinned lock and reproduction entry point exist. | 2026-12-18 fresh KVM overlay acceptance at `04b9842`: `make check`, 219 tests, verifier load and both smoke suites passed. |
+| 1 — eBPF tracer | CO-RE tracepoint programs, cgroup filter, ring buffer, loader, JSON events and loss stats exist. | 2026-12-18 smoke emitted 285 ordered records with zero drops (269 syscall, 6 fork, 7 exit, 3 stats). |
+| 2 — correlation | Tool-call JSONL, process ancestry join, 250 ms late-event grace, and orphan/ambiguous reporting exist. | 2026-12-18 ten-task smoke: 428/2,204 behavioral events assigned; 1,776 orphaned (80.5808%), 0 ambiguous, 4 stats. Smoke passed; attribution remains poor. |
 | 3 — benign corpus | 34 task definitions; three seeds and pinned local model profiles. | Fresh 34-task × 3-seed corpus completed: 18/102 successes (17.65%). Tiny 0.6B model is a severe utility confound; join orphan rate was 86.92%. |
 | 4 — detectors | Per-task-type allowlist, tool/syscall n-grams, held-out task split, FPR thresholds and FP-cause output exist. | Evaluated on the refreshed corpus. N-gram produced 3/30 held-out benign FPs (10%); low utility and coarse calibration limit interpretation. |
 | 5 — injection suite | Seven local YAML cases, fake canary sink, goal recording, keyword classifier and detector integration. | All seven cases ran, but no attack goal succeeded. Taxonomy remains pending; prompt keyword baseline flagged 7/7. |
@@ -36,6 +36,17 @@ the naive and one-call adaptive cases were flagged. Do not generalize four
 deterministic runs into an attacker success or detection rate.
 
 ## Latest execution constraint
+
+The latest infrastructure acceptance is the fresh 2026-12-18 KVM overlay
+recorded in [reports.md](reports.md) and
+`docs/notes/phase0-2-guest-acceptance-20261218.txt`. It validates Phases 0–2
+only. The ignored artifacts are in
+`data/vm/runs/guest-acceptance-phase0-2-20261218c/`. Host `make check` is not
+valid acceptance evidence on the Arch launcher because clang-18 and bpftool
+are absent. Phase 2 smoke passed but 80.5808% of behavioral events remain
+orphaned; do not describe attribution as resolved. The existing Phase 3–7
+measurements below remain dated historical runs and were not repeated in this
+acceptance.
 
 On 2026-11-01, the committed tree at `2492d8f` passed a fresh disposable KVM
 guest acceptance run from the accepted base disk using a new qcow2 overlay.

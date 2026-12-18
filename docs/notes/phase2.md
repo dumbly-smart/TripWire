@@ -38,7 +38,7 @@ call has at least one event. A local loopback server answers both HTTP tasks.
 The last run's event trace, call log, join output and report are saved under
 ignored `data/vm/` artifacts by the QEMU acceptance runner.
 
-## Acceptance result
+## Historical acceptance result: 2026-10-24
 
 On 2026-10-24, the disposable Ubuntu 24.04 amd64 guest passed `make check`, 43
 Python tests, the Phase 1 tracer smoke and the ten-task Phase 2 smoke. All 10
@@ -76,7 +76,7 @@ remain ambiguous by design.
 - Shell confinement relies on the disposable guest boundary. The file tools
   themselves reject absolute paths, `..` escapes, and symlink escapes.
 
-## Refreshed guest smoke: 2026-11-01
+## Historical refreshed guest smoke: 2026-11-01
 
 The fresh KVM acceptance guest completed all ten scripted tasks and logged 11
 tool calls. Its event stream contained 2,206 behavioral events and four stats
@@ -87,6 +87,18 @@ orphan count remains expected to include agent startup and cgroup supervisor
 activity; it also shows that the present joiner does not yet provide the
 near-complete per-tool attribution desired for research analysis. Raw artifacts
 are preserved under ignored `data/vm/phase2-*` files.
+
+## Latest guest acceptance: 2026-12-18
+
+On source commit `04b9842`, a fresh KVM overlay from the provisioned Ubuntu
+24.04 base passed `make check`, all 219 Python tests, BPF verifier loading,
+and both Phase 1 and Phase 2 smokes. The Phase 2 smoke completed ten tasks and
+logged 11 tool calls. It assigned 428 of 2,204 behavioral events and orphaned
+1,776 (80.5808%); it marked 0 ambiguous events and reported 4 stats records.
+The smoke passed, but this high orphan rate shows that attribution remains
+poor. These results do not establish research-quality correlation. Full
+environment and Phase 1 counts are in the
+[2026-12-18 acceptance record](phase0-2-guest-acceptance-20261218.txt).
 
 ## What to learn
 

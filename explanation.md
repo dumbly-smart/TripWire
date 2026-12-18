@@ -366,6 +366,17 @@ Start at the run manifest to identify model, task and detector configs. Then:
 
 ## 12. Current evidence and its limits
 
+The latest infrastructure acceptance is a fresh 2026-12-18 KVM overlay from
+the provisioned Ubuntu 24.04 base, source commit `04b9842`. `make check`, 219
+Python tests, BPF verifier loading and the Phase 1–2 smoke suites passed. The
+Phase 2 join still orphaned 1,776/2,204 behavioral events (80.5808%), so
+passing the smoke does not mean useful attribution is solved. This acceptance
+did not rerun Phases 3–7; the corpus and campaign measurements below remain
+historical results for their recorded profiles and run dates. The host is
+Arch Linux and lacks clang-18 and bpftool, so host `make check` is not
+acceptance evidence. Full counts and artifact location are in
+`docs/notes/phase0-2-guest-acceptance-20261218.txt`.
+
 The latest KVM corpus used 34 benign task definitions × three seeds (102
 attempts) with Ollama 0.40.7 and `qwen3:0.6b-q4_K_M`; 18 task checks passed
 (17.65%). The join assigned 188/1,582 behavioral events, orphaned 1,375

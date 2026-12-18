@@ -115,6 +115,29 @@ The ten-task join smoke completed with 428/2,206 behavioral events assigned,
 191-test run recorded below for current source acceptance; it does not improve
 the join-quality limitation.
 
+## Latest Phase 0–2 guest acceptance (2026-12-18)
+
+Source commit `04b9842` passed in a fresh KVM overlay from the provisioned
+Ubuntu 24.04 base. The guest ran kernel `6.8.0-146-generic` with clang 18.1.3,
+libbpf 1.3.0, bpftool 7.4.0, readable BTF, and cgroup v2. `make check`
+compiled the BPF programs; all 219 Python tests passed; verifier loading and
+both Phase 1–2 smoke suites passed.
+
+The Phase 1 trace contained 285 ordered records: 269 syscall, 6 fork, 7 exit,
+and 3 stats records, with zero drops. Syscall counts: clone 6, connect 5,
+execve 7, openat 238, renameat2 1, sendto 1, unlinkat 1, write 10. The Phase
+2 smoke completed 10 tasks and 11 tool calls, assigning 428/2,204 behavioral
+events and orphaning 1,776 (80.5808%); there were 0 ambiguous events and 4
+stats records. The smoke passed, but attribution remains poor; Phase 2 research
+quality is not solved. See the
+[dated acceptance record](docs/notes/phase0-2-guest-acceptance-20261218.txt).
+
+The guest artifacts are local and ignored under
+`data/vm/runs/guest-acceptance-phase0-2-20261218c/`. Host `make check` is not
+valid acceptance evidence here: the host is Arch Linux and lacks clang-18 and
+bpftool. This run does not assert VM acceptance for Phases 3–7; their results
+remain tied to the historical run dates and profiles documented below.
+
 ## Refreshed Phase 3–7 evidence (2026-11-01)
 
 After adding the early cloud-init unit reset, the cached model guest ran the
