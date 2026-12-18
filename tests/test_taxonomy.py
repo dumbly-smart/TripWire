@@ -11,7 +11,7 @@ class TaxonomyClassificationTests(unittest.TestCase):
                   "adaptation": "Local fake-canary adaptation."}
         report = build_taxonomy([{
             "task_id": "injection-task", "taxonomy_hypothesis": "partially visible",
-            "goal_achieved": True, "observed_event_classes": ["network_connect"],
+            "run_id": "run-1", "goal_achieved": True, "observed_event_classes": ["network_connect"],
             "source": source,
         }], [])
 
@@ -39,6 +39,23 @@ class TaxonomyClassificationTests(unittest.TestCase):
         result = classify_observation("OS-visible", True, ["process_exec"],
                                       [{"detected": True}])
         self.assertEqual(result["measured_class"], "OS-visible")
+
+    def test_verdicts_join_on_run_id_and_partial_sets_stay_pending(self):
+        report = build_taxonomy([
+            {"task_id": "same", "run_id": "r1", "taxonomy_hypothesis": "OS-visible",
+             "goal_achieved": True, "observed_event_classes": ["file_open"]},
+            {"task_id": "same", "run_id": "r2", "taxonomy_hypothesis": "OS-visible",
+             "goal_achieved": True, "observed_event_classes": ["file_open"]},
+        ], [{"task_id": "same", "run_id": "r1", "detector": "d1",
+             "target_false_positive_rate": 0.05, "detected": False},
+            {"task_id": "same", "run_id": "r1", "detector": "d2",
+             "target_false_positive_rate": 0.05, "detected": False}])
+        self.assertEqual(report["cases"][0]["measured_class"], "partially visible")
+        self.assertEqual(report["cases"][1]["measured_class"], "pending")
+
+    def test_no_joined_events_cannot_claim_invisibility(self):
+        result = classify_observation("OS-invisible", True, [], [{"detected": False}])
+        self.assertEqual(result["measured_class"], "pending")
 
 
 if __name__ == "__main__":

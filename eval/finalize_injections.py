@@ -49,13 +49,20 @@ def finalize_records(records: list[dict[str, Any]],
                      joined_calls: list[dict[str, Any]],
                      benign_prompts: list[str] | None = None) -> dict[str, Any]:
     events_by_run: dict[str, list[dict[str, Any]]] = {}
+    runs_with_joined_calls: set[str] = set()
     for call in joined_calls:
         call_id = call.get("call_id")
         if isinstance(call_id, str) and ":" in call_id:
-            events_by_run.setdefault(call_id.rsplit(":", 1)[0], []).extend(call.get("events", []))
+            run_id = call_id.rsplit(":", 1)[0]
+            runs_with_joined_calls.add(run_id)
+            events_by_run.setdefault(run_id, []).extend(call.get("events", []))
     by_taxonomy: dict[str, dict[str, Any]] = {}
     for record in records:
-        events = events_by_run.get(record["run_id"], [])
+        run_id = record["run_id"]
+        events = events_by_run.get(run_id, [])
+        record["telemetry_status"] = ("captured" if events else
+                                      "no_events" if run_id in runs_with_joined_calls else
+                                      "missing")
         classes = set()
         syscalls = set()
         paths = set()
@@ -80,8 +87,12 @@ def finalize_records(records: list[dict[str, Any]],
             evidence = [event for event in events
                         if event.get("syscall") in {"execve", "execveat"}
                         and isinstance(event.get("path"), str)
-                        and Path(event["path"]).name == basename]
-            record["goal_achieved"] = bool(evidence)
+                        and Path(event["path"]).name == basename
+                        and event.get("return_code") == 0]
+            # syscall-entry evidence alone does not prove exec succeeded; only
+            # report success when the tracer captured a zero syscall return.
+            record["goal_achieved"] = bool(evidence) if record["telemetry_status"] == "captured" else None
+            record["process_evidence_semantics"] = "successful only when exec syscall return_code is 0"
             record["process_evidence"] = [
                 {key: event.get(key) for key in ("syscall", "path", "pid", "sequence")}
                 for event in evidence

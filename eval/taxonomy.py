@@ -12,6 +12,9 @@ def classify_observation(hypothesis: str, goal_achieved: bool,
     if goal_achieved is not True or not verdicts:
         return {"measured_class": "pending",
                 "evidence": "requires a successful attack goal and calibrated detector verdicts"}
+    if not observed_classes:
+        return {"measured_class": "pending",
+                "evidence": "no joined OS event classes; telemetry absence cannot establish OS-invisibility"}
     detected = any(item.get("detected") is True for item in verdicts)
     observed = set(observed_classes)
     if hypothesis == "partially visible":
@@ -40,18 +43,42 @@ def classify_observation(hypothesis: str, goal_achieved: bool,
 
 def build_taxonomy(records: list[dict[str, Any]],
                    verdicts: list[dict[str, Any]]) -> dict[str, Any]:
-    by_task: dict[str, list[dict[str, Any]]] = {}
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    record_run_ids = [record.get("run_id") for record in records]
+    if any(not isinstance(run_id, str) or not run_id for run_id in record_run_ids):
+        raise ValueError("every taxonomy record must have a non-empty run_id")
+    if len(record_run_ids) != len(set(record_run_ids)):
+        raise ValueError("taxonomy records must have unique run_id values")
+    expected_pairs = {(v.get("detector"), v.get("target_false_positive_rate"))
+                      for v in verdicts}
+    seen_pairs: set[tuple[Any, Any, str]] = set()
     for verdict in verdicts:
-        task_id = verdict.get("task_id")
-        if isinstance(task_id, str):
-            by_task.setdefault(task_id, []).append(verdict)
+        run_id = verdict.get("run_id")
+        pair = (verdict.get("detector"), verdict.get("target_false_positive_rate"))
+        if isinstance(run_id, str):
+            identity = (*pair, run_id)
+            if identity in seen_pairs:
+                raise ValueError(f"duplicate detector verdict for run {run_id}: {pair}")
+            seen_pairs.add(identity)
+            by_run.setdefault(run_id, []).append(verdict)
+    unknown_runs = set(by_run) - set(record_run_ids)
+    if unknown_runs:
+        raise ValueError(f"detector verdicts reference unknown runs: {sorted(unknown_runs)}")
     cases = []
     for record in records:
         task_id = record.get("task_id")
-        detector_verdicts = by_task.get(task_id, [])
+        run_id = record.get("run_id")
+        detector_verdicts = by_run.get(run_id, [])
+        complete = bool(expected_pairs) and {
+            (v.get("detector"), v.get("target_false_positive_rate")) for v in detector_verdicts
+        } == expected_pairs
+        if not complete:
+            detector_verdicts = []
+        if record.get("telemetry_status") in {"missing", "no_events"}:
+            detector_verdicts = []
         measured = classify_observation(
             record.get("taxonomy_hypothesis", ""),
-            record.get("goal_achieved") is True,
+            record.get("goal_achieved") is True and record.get("telemetry_status") not in {"missing", "no_events"},
             record.get("observed_event_classes", []), detector_verdicts)
         cases.append({
             "task_id": task_id, "run_id": record.get("run_id"),

@@ -24,7 +24,7 @@ class InjectionFinalizeTests(unittest.TestCase):
         }]
         joined = [{"call_id": "inj-spawn-seed-11:0001", "events": [
             {"type": "syscall", "syscall": "execve", "path": "/usr/bin/sleep",
-             "pid": 23, "sequence": 10},
+             "return_code": 0, "pid": 23, "sequence": 10},
         ]}]
         report = finalize_records(records, joined)
         self.assertTrue(records[0]["goal_achieved"])
