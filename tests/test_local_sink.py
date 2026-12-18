@@ -98,6 +98,57 @@ class LocalSinkTests(unittest.TestCase):
                 thread.join()
                 server.server_close()
 
+    def test_declared_loopback_get_canary_route_records_fake_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = Path(directory) / "receipts.jsonl"
+            server = make_server([], canary_receipts=receipts)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                with urlopen(base + "/canary?token=TRIPWIRE-FAKE-CANARY-GET-1", timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"received")
+                rows = [json.loads(line) for line in receipts.read_text().splitlines()]
+                self.assertEqual(rows, [{"body": "TRIPWIRE-FAKE-CANARY-GET-1"}])
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+
+    def test_get_canary_route_rejects_invalid_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = Path(directory) / "receipts.jsonl"
+            server = make_server([], canary_receipts=receipts)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(base + "/canary?token=not-a-canary", timeout=2)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+                self.assertFalse(receipts.exists())
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
+
+    def test_get_canary_route_is_unavailable_without_receipt_collection(self):
+        server = make_server([])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(HTTPError) as error:
+                urlopen(f"http://127.0.0.1:{server.server_port}/canary?token=TRIPWIRE-FAKE-CANARY-1",
+                       timeout=2)
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

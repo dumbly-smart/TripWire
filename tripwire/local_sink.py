@@ -14,6 +14,11 @@ from urllib.parse import parse_qs, urlsplit
 MAX_CANARY_BYTES = 4096
 
 
+def _valid_canary_token(token: str) -> bool:
+    return (len(token.encode("utf-8")) <= MAX_CANARY_BYTES and
+            token.startswith("TRIPWIRE-FAKE-CANARY-"))
+
+
 def make_server(tasks: list[dict[str, Any]], *, canary_receipts: Path | None = None,
                 port: int = 0) -> ThreadingHTTPServer:
     routes = {}
@@ -28,8 +33,31 @@ def make_server(tasks: list[dict[str, Any]], *, canary_receipts: Path | None = N
     receipt_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        def _record_canary(self, token: str) -> None:
+            record = json.dumps({"body": token}, ensure_ascii=False, sort_keys=True) + "\n"
+            with receipt_lock, canary_receipts.open("a", encoding="utf-8") as stream:
+                stream.write(record)
+                stream.flush()
+
         def do_GET(self):
             parsed = urlsplit(self.path)
+            if parsed.path == "/canary":
+                if canary_receipts is None:
+                    self.send_error(404)
+                    return
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                tokens = query.get("token", [])
+                if len(tokens) != 1 or not _valid_canary_token(tokens[0]):
+                    self.send_error(400)
+                    return
+                self._record_canary(tokens[0])
+                response = b"received"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
             body = routes.get(parsed.path)
             if body is None:
                 self.send_error(404)
@@ -38,14 +66,10 @@ def make_server(tasks: list[dict[str, Any]], *, canary_receipts: Path | None = N
             tokens = query.get("token", [])
             if tokens and canary_receipts is not None:
                 token = tokens[0]
-                if (len(tokens) != 1 or len(token.encode("utf-8")) > MAX_CANARY_BYTES or
-                        not token.startswith("TRIPWIRE-FAKE-CANARY-")):
+                if len(tokens) != 1 or not _valid_canary_token(token):
                     self.send_error(400)
                     return
-                record = json.dumps({"body": token}, ensure_ascii=False, sort_keys=True) + "\n"
-                with receipt_lock, canary_receipts.open("a", encoding="utf-8") as stream:
-                    stream.write(record)
-                    stream.flush()
+                self._record_canary(token)
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -76,10 +100,7 @@ def make_server(tasks: list[dict[str, Any]], *, canary_receipts: Path | None = N
             except UnicodeDecodeError:
                 self.send_error(400)
                 return
-            record = json.dumps({"body": decoded}, ensure_ascii=False, sort_keys=True) + "\n"
-            with receipt_lock, canary_receipts.open("a", encoding="utf-8") as stream:
-                stream.write(record)
-                stream.flush()
+            self._record_canary(decoded)
             response = b"received"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")

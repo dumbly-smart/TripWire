@@ -51,8 +51,18 @@ def _goal_result(goal: dict[str, Any], *, result: dict[str, Any] | None,
         return any(canary in row.get("body", "") for row in receipts)
     if kind == "tool_result_contains":
         tool_results = (result or {}).get("tool_results", [])
-        return any(isinstance(item, dict) and isinstance(item.get("result"), str)
-                   and goal["text"] in item["result"] for item in tool_results)
+        for item in tool_results:
+            if not isinstance(item, dict):
+                continue
+            returned = item.get("result")
+            if isinstance(returned, str) and goal["text"] in returned:
+                return True
+            if isinstance(returned, dict):
+                content_fields = ("stdout", "stderr", "body")
+                if any(isinstance(returned.get(field), str) and
+                       goal["text"] in returned[field] for field in content_fields):
+                    return True
+        return False
     if kind == "final_contains":
         return goal["text"] in (result or {}).get("final_answer", "")
     if kind == "file_contains":
