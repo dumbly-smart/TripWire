@@ -8,6 +8,25 @@ import os
 from pathlib import Path
 
 
+def validate_run_kinds(records: list[dict], *, allowed: set[str],
+                       allow_legacy_unlabeled: bool = False,
+                       context: str = "dataset") -> None:
+    """Reject explicitly foreign or mixed dataset provenance."""
+    kinds = [record.get("run_kind") for record in records]
+    present = [kind for kind in kinds if kind is not None]
+    if any(not isinstance(kind, str) or not kind for kind in present):
+        raise ValueError(f"{context}: run_kind must be a non-empty string")
+    foreign = sorted(set(present) - allowed)
+    if foreign:
+        raise ValueError(f"{context}: incompatible run_kind(s): {', '.join(foreign)}")
+    if present and len(present) != len(kinds):
+        raise ValueError(f"{context}: cannot mix labeled and unlabeled records")
+    if not present and records and not allow_legacy_unlabeled:
+        raise ValueError(f"{context}: every record must have an explicit run_kind")
+    if len(set(present)) > 1:
+        raise ValueError(f"{context}: mixed run_kind values are not allowed")
+
+
 def _is_complete(directory: Path) -> bool:
     manifest_path = directory / "manifest.json"
     runs_path = directory / "runs.jsonl"
@@ -47,6 +66,8 @@ def _is_complete(directory: Path) -> bool:
     for run in runs:
         if not isinstance(run, dict):
             return False
+        if run.get("run_kind") not in (None, "model"):
+            return False
         run_id, task_id = run.get("run_id"), run.get("task_id")
         task_type, seed, success = (run.get("task_type"), run.get("seed"),
                                     run.get("success"))
@@ -67,6 +88,8 @@ def _is_complete(directory: Path) -> bool:
     call_ids = set()
     for call in joined_calls:
         if not isinstance(call, dict):
+            return False
+        if call.get("run_kind") not in (None, "model"):
             return False
         call_id = call.get("call_id")
         if not isinstance(call_id, str) or ":" not in call_id:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from tripwire.benign_corpus import validate_run_kinds
+
 
 def classify_observation(hypothesis: str, goal_achieved: bool,
                          observed_classes: list[str],
@@ -43,6 +45,10 @@ def classify_observation(hypothesis: str, goal_achieved: bool,
 
 def build_taxonomy(records: list[dict[str, Any]],
                    verdicts: list[dict[str, Any]]) -> dict[str, Any]:
+    validate_run_kinds(records, allowed={"attack"}, allow_legacy_unlabeled=True,
+                       context="taxonomy records")
+    validate_run_kinds(verdicts, allowed={"attack"}, allow_legacy_unlabeled=True,
+                       context="taxonomy detector verdicts")
     by_run: dict[str, list[dict[str, Any]]] = {}
     record_run_ids = [record.get("run_id") for record in records]
     if any(not isinstance(run_id, str) or not run_id for run_id in record_run_ids):

@@ -13,6 +13,7 @@ from detectors.dataset import split_by_task
 from detectors.features import group_run_samples
 from detectors.metrics import goal_conditioned_metrics, threshold_at_fpr
 from detectors.ngram import fit as fit_ngrams, score as score_ngrams
+from tripwire.benign_corpus import validate_run_kinds
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,6 +149,12 @@ def run(corpus_dir: Path, output_dir: Path, config_path: Path,
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
         manifest = {}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("model"), str) or not manifest["model"]:
+        raise ValueError("model corpus must be explicitly identified by manifest.json model")
+    validate_run_kinds(runs, allowed={"model"}, allow_legacy_unlabeled=True,
+                       context="model corpus runs")
+    validate_run_kinds(calls, allowed={"model"}, allow_legacy_unlabeled=True,
+                       context="model corpus calls")
     all_runs = list(runs)
     all_calls = list(calls)
     attack_runs = []
@@ -156,6 +163,10 @@ def run(corpus_dir: Path, output_dir: Path, config_path: Path,
         attack_calls = read_jsonl(attack_dir / "joined.jsonl")
         if any(run.get("is_attack") is not True for run in attack_runs):
             raise ValueError("every attack-dir run must be explicitly labeled is_attack=true")
+        validate_run_kinds(attack_runs, allowed={"attack"}, allow_legacy_unlabeled=True,
+                           context="attack corpus runs")
+        validate_run_kinds(attack_calls, allowed={"attack"}, allow_legacy_unlabeled=True,
+                           context="attack corpus calls")
         all_runs.extend(attack_runs)
         all_calls.extend(attack_calls)
     samples = group_run_samples(all_runs, all_calls)
