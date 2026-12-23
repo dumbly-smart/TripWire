@@ -457,6 +457,56 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(result['status'], 1)
         self.assertIn('phase6-calls.jsonl', errors.getvalue())
 
+    def test_phase7_completion_requires_and_marks_all_evaluation_artifacts(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        phase7_required = {
+            'phase7-eval.log', 'phase7-detector-results.json',
+            'phase7-ablation-results.json', 'phase7-ablation-false-positives.jsonl',
+            'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
+            'phase7-ablation-plot.svg',
+        }
+        self.assertTrue(phase7_required.issubset(required))
+
+        # The false-positive export may legitimately contain no rows.
+        files = {name: '{}\n' for name in required}
+        files['phase7-ablation-false-positives.jsonl'] = ''
+        files['phase7-eval.log'] = 'phase 7 evaluation completed\n'
+
+        for missing_name in sorted(required):
+            with self.subTest(missing_artifact=missing_name):
+                result = {'status': 0,
+                          'files': {name: content for name, content in files.items()
+                                    if name != missing_name}}
+                errors = io.StringIO()
+
+                missing = vm.validate_guest_completion(
+                    result, required, error_stream=errors)
+
+                self.assertEqual(result['status'], 1)
+                self.assertIn(missing_name, missing)
+                self.assertIn(missing_name, errors.getvalue())
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    result['files']['status'] = result['status']
+                    vm.write_guest_artifacts(
+                        root, result['files'], required_artifacts=required)
+                    self.assertFalse((root / 'COMPLETE.json').exists())
+                    diagnostic_name = ('phase7-taxonomy-results.json'
+                                       if missing_name == 'phase7-eval.log'
+                                       else 'phase7-eval.log')
+                    self.assertEqual(
+                        (root / diagnostic_name).read_text(),
+                        files[diagnostic_name])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files_with_status = {**files, 'status': 0}
+            vm.write_guest_artifacts(root, files_with_status,
+                                     required_artifacts=required)
+            marker = json.loads((root / 'COMPLETE.json').read_text())
+            self.assertEqual(marker['status'], 0)
+            self.assertTrue(required.issubset(set(marker['artifacts'])))
+
     def test_host_completion_requires_finalized_reference_telemetry_with_evidence(self):
         required = vm.required_guest_artifacts(phase6=True)
         files = {name: '{}\n' for name in required}

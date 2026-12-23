@@ -104,7 +104,11 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase6-false-positives.jsonl', 'phase6-attack-verdicts.jsonl'})
     if phase7:
         required.update({'phase7-eval.log', 'phase7-detector-results.json',
-                         'phase7-taxonomy-results.json'})
+                         'phase7-ablation-results.json',
+                         'phase7-ablation-false-positives.jsonl',
+                         'phase7-ablation-attack-verdicts.jsonl',
+                         'phase7-taxonomy-results.json',
+                         'phase7-ablation-plot.svg'})
     return required
 
 
