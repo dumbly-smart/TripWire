@@ -712,6 +712,23 @@ class ImageVerificationTests(unittest.TestCase):
             self.assertEqual(namespace['files'], {
                 'phase5-runs.jsonl': 'active contents\n'})
 
+    def test_guest_artifact_map_setup_executes_as_dict_with_controls_paths(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        start = source.index('ARTIFACT_PATHS = {')
+        end = source.index("if sys.argv[2] != '1':", start)
+        setup = source[start:end]
+        namespace = {}
+        exec(setup, namespace)
+
+        artifact_paths = namespace['ARTIFACT_PATHS']
+        self.assertIsInstance(artifact_paths, dict)
+        self.assertIn('controls-summary.json', artifact_paths)
+        self.assertEqual(
+            artifact_paths['controls-summary.json'],
+            '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/positive-control-summary.json')
+        self.assertIn('controls-tracer-shutdown-status.txt', artifact_paths)
+
     def test_phase3_runner_streams_flushed_run_summaries_to_serial(self):
         script = (Path(__file__).resolve().parents[1] /
                   'scripts/smoke_benign_corpus.sh').read_text()

@@ -1826,7 +1826,7 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase7-ablation-false-positives.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/false-positives.jsonl',
                    'phase7-ablation-attack-verdicts.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/attack-verdicts.jsonl',
                    'phase7-taxonomy-results.json': '/opt/tripwire/data/injection-corpus/taxonomy-results.json',
-                   'phase7-ablation-plot.svg': '/opt/tripwire/data/injection-corpus/ablation-eval/ablation-tpr.svg'}.items()
+                   'phase7-ablation-plot.svg': '/opt/tripwire/data/injection-corpus/ablation-eval/ablation-tpr.svg'}
 ARTIFACT_PATHS.update({
     'controls-summary.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/positive-control-summary.json',
     'controls-manifest.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/manifest.json',
