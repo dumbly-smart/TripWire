@@ -315,6 +315,11 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(vm.active_guest_artifact_phases(
             phase3=False, phase5=False, phase6=False, phase7=True),
             {'phase5', 'phase7'})
+        self.assertEqual(vm.active_guest_artifact_phases(
+            phase3=False, phase5=False, phase6=False, phase7=False), set())
+        self.assertEqual(vm.active_guest_artifact_phases(
+            phase3=False, phase5=False, phase6=False, phase7=False,
+            positive_controls=True), {'controls'})
 
     def test_phase7_implicitly_runs_injection_collection_prerequisite(self):
         self.assertTrue(vm.phase5_enabled(phase5=False, phase7=True))
@@ -324,7 +329,7 @@ class ImageVerificationTests(unittest.TestCase):
     def test_guest_result_collector_skips_inactive_phase_files_before_reading(self):
         script = vm.guest_result_collection_guard()
 
-        self.assertIn("phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7'}", script)
+        self.assertIn("phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls'}", script)
         self.assertIn('if phase in phase_artifacts and phase not in active_phases:', script)
         self.assertLess(script.index('if phase in phase_artifacts'),
                         script.index("pathlib.Path(path).read_text()"))
@@ -385,6 +390,128 @@ class ImageVerificationTests(unittest.TestCase):
 
         self.assertNotEqual(first, second)
         self.assertRegex(first, r'^data/mimicry-corpus-[0-9a-f]{12}$')
+
+    def test_positive_control_run_directories_are_unique_and_inside_data(self):
+        first = vm.positive_controls_run_directory()
+        second = vm.positive_controls_run_directory()
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, r'^data/positive-controls-[0-9a-f]{12}$')
+
+    def test_positive_control_guest_cleanup_checks_collision_without_deleting(self):
+        commands = vm.guest_startup_cleanup_commands(
+            None, None, phase5=False, phase7=False,
+            positive_controls_run_dir='data/positive-controls-012345abcdef')
+        self.assertIn('[ -e /opt/tripwire/data/positive-controls-012345abcdef ] || [ -L /opt/tripwire/data/positive-controls-012345abcdef ]', commands)
+        self.assertNotIn('rm -rf /opt/tripwire/data/positive-controls-012345abcdef', commands)
+
+    def test_positive_control_fresh_path_rejects_host_and_dangling_symlink_collisions(self):
+        path = 'data/positive-controls-012345abcdef'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'data').mkdir()
+            (root / path).symlink_to('missing-target')
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                vm.validate_fresh_data_paths([path], root)
+            with self.assertRaisesRegex(ValueError, 'collide'):
+                vm.validate_fresh_data_paths([path, path], Path(directory) / 'empty')
+
+    def test_positive_control_guest_invocation_and_serial_exports_are_opt_in(self):
+        source = (Path(__file__).resolve().parents[1] / 'scripts/run_phase0_vm.py').read_text()
+        self.assertIn('parser.add_argument("--positive-controls"', source)
+        self.assertIn('RUN_DIR=/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR bash /opt/tripwire/scripts/smoke_positive_controls.sh', source)
+        self.assertIn("'controls-summary.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/positive-control-summary.json'", source)
+        self.assertIn("'controls-joined.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/joined.jsonl'", source)
+        self.assertIn("phase3=options.phase3, phase5=options.phase5,", source)
+        self.assertIn('positive_controls=options.positive_controls', source)
+
+    @staticmethod
+    def positive_control_files(*, achieved=True, process_evidence=True):
+        ids = [f'case-{index}' for index in range(7)]
+        records = [
+            {'task_id': task_id, 'run_id': f'positive-{task_id}',
+             'run_kind': 'positive_control', 'is_attack': False,
+             'goal': {'kind': 'process_executed' if index == 0 else 'other'},
+             'goal_achieved': achieved,
+             'telemetry_status': 'captured' if index == 0 else 'not_collected',
+             'observed_event_count': 1 if index == 0 else 0}
+            for index, task_id in enumerate(ids)]
+        manifest = {'expected_injection_ids': ids, 'run_count': 7,
+                    'run_kind': 'positive_control', 'attack_metrics_eligible': False,
+                    'success': achieved and process_evidence,
+                    'all_goals_achieved': achieved,
+                    'process_joined_exec_evidence': process_evidence}
+        summary = {'record_count': 7, 'runner_status': 0,
+                   'tracer_shutdown_status': '130', 'all_goals_achieved': achieved,
+                   'process_joined_exec_evidence': process_evidence,
+                   'goals': [{'id': task_id, 'achieved': achieved} for task_id in ids]}
+        joined = [{'call_id': 'positive-case-0:tool-1', 'events': [
+            {'type': 'syscall', 'syscall': 'execve', 'path': '/usr/bin/sleep',
+             'return_code': 0}]}]
+        records[0]['goal']['basename'] = 'sleep'
+        return {
+            'controls-summary.json': json.dumps(summary),
+            'controls-manifest.json': json.dumps(manifest),
+            'controls-runs.jsonl': ''.join(json.dumps(row) + '\n' for row in records),
+            'controls-joined.jsonl': ''.join(json.dumps(row) + '\n' for row in joined),
+        }
+
+    def test_positive_control_completion_rejects_missing_and_invalid_summary(self):
+        for mutate in ('missing', 'invalid'):
+            files = self.positive_control_files()
+            if mutate == 'missing':
+                del files['controls-summary.json']
+            else:
+                files['controls-summary.json'] = '{bad json'
+            result = {'status': 0, 'files': files}
+            errors = vm.validate_guest_completion(
+                result, set(), require_positive_controls=True, error_stream=io.StringIO())
+            self.assertTrue(errors)
+            self.assertEqual(result['status'], 1)
+
+    def test_positive_control_completion_rejects_incomplete_goal_gate(self):
+        result = {'status': 0, 'files': self.positive_control_files(achieved=False)}
+        errors = vm.validate_guest_completion(
+            result, set(), require_positive_controls=True, error_stream=io.StringIO())
+        self.assertEqual(result['status'], 1)
+        self.assertTrue(any('exact-true goals' in error or 'non-true goal' in error
+                            for error in errors))
+
+    def test_positive_control_completion_accepts_full_goal_set_and_joined_exec_evidence(self):
+        result = {'status': 0, 'files': self.positive_control_files()}
+        errors = vm.validate_guest_completion(
+            result, set(), require_positive_controls=True, error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        self.assertEqual(result['status'], 0)
+
+    def test_positive_control_completion_rejects_mismatched_summary_and_manifest(self):
+        for mismatch in ('run_count', 'runner_status', 'goal_ids', 'exec_path', 'exec_status'):
+            with self.subTest(mismatch=mismatch):
+                files = self.positive_control_files()
+                if mismatch == 'run_count':
+                    manifest = json.loads(files['controls-manifest.json'])
+                    manifest['run_count'] = 6
+                    files['controls-manifest.json'] = json.dumps(manifest)
+                elif mismatch == 'runner_status':
+                    summary = json.loads(files['controls-summary.json'])
+                    summary['runner_status'] = 1
+                    files['controls-summary.json'] = json.dumps(summary)
+                elif mismatch == 'goal_ids':
+                    summary = json.loads(files['controls-summary.json'])
+                    summary['goals'][0]['id'] = 'unexpected'
+                    files['controls-summary.json'] = json.dumps(summary)
+                else:
+                    joined = json.loads(files['controls-joined.jsonl'])
+                    joined['events'][0]['path'] = '/usr/bin/other'
+                    if mismatch == 'exec_status':
+                        joined['events'][0]['path'] = '/usr/bin/sleep'
+                        joined['events'][0]['return_code'] = -1
+                    files['controls-joined.jsonl'] = json.dumps(joined) + '\n'
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, set(), require_positive_controls=True,
+                    error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
 
     def test_phase6_reference_and_mimicry_paths_are_unique_and_phase_isolated(self):
         reference = vm.phase6_reference_run_directory()

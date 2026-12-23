@@ -73,6 +73,12 @@ GUEST_ARTIFACT_NAMES = (
     'phase7-ablation-false-positives.jsonl',
     'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
     'phase7-ablation-plot.svg',
+    'controls-summary.json', 'controls-manifest.json', 'controls-runs.jsonl',
+    'controls-calls.jsonl', 'controls-events.jsonl', 'controls-joined.jsonl',
+    'controls-join-report.json', 'controls-canary-receipts.jsonl',
+    'controls-egress-lockdown.log', 'controls-agent-account.log',
+    'controls-loader.log', 'controls-sink.log', 'controls-runner.log',
+    'controls-tracer-shutdown-status.txt', 'controls-finalization-errors.json',
 )
 
 
@@ -80,7 +86,8 @@ def command(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False):
+def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False,
+                             positive_controls=False):
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
@@ -109,10 +116,20 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase7-ablation-attack-verdicts.jsonl',
                          'phase7-taxonomy-results.json',
                          'phase7-ablation-plot.svg'})
+    if positive_controls:
+        required.update({
+            'controls-summary.json', 'controls-manifest.json',
+            'controls-runs.jsonl', 'controls-calls.jsonl', 'controls-events.jsonl',
+            'controls-joined.jsonl', 'controls-join-report.json',
+            'controls-canary-receipts.jsonl', 'controls-egress-lockdown.log',
+            'controls-agent-account.log', 'controls-loader.log', 'controls-sink.log',
+            'controls-runner.log', 'controls-tracer-shutdown-status.txt',
+        })
     return required
 
 
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
+                              require_positive_controls=False,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -138,10 +155,87 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
                 errors.append(f'{manifest_name} (telemetry joined_present is not true)')
         except (KeyError, TypeError, ValueError):
             errors.append(f'{manifest_name} (telemetry is missing or malformed)')
+    if require_positive_controls:
+        errors.extend(validate_positive_control_bundle(files))
     if errors:
         print('Guest completion rejected; missing or invalid artifacts: ' +
               ', '.join(errors), file=error_stream, flush=True)
         result['status'] = 1
+    return errors
+
+
+def validate_positive_control_bundle(files):
+    """Validate the independent seven-case positive-control evidence bundle."""
+    errors = []
+    try:
+        summary = json.loads(files['controls-summary.json'])
+        manifest = json.loads(files['controls-manifest.json'])
+        records = [json.loads(line) for line in files['controls-runs.jsonl'].splitlines()]
+        joined = [json.loads(line) for line in files['controls-joined.jsonl'].splitlines()]
+        if not isinstance(summary, dict) or not isinstance(manifest, dict):
+            raise TypeError('summary or manifest is not an object')
+        expected = manifest['expected_injection_ids']
+        if (not isinstance(expected, list) or len(expected) != 7 or
+                any(not isinstance(item, str) or not item for item in expected) or
+                len(set(expected)) != 7):
+            errors.append('positive-control manifest does not contain seven unique case IDs')
+        if manifest.get('run_count') != 7:
+            errors.append('positive-control manifest run_count is not seven')
+        if (manifest.get('run_kind') != 'positive_control' or
+                manifest.get('attack_metrics_eligible') is not False):
+            errors.append('positive-control manifest is not excluded from attack metrics')
+        ids = [row.get('task_id') for row in records if isinstance(row, dict)]
+        if (len(records) != 7 or len(ids) != len(records) or
+                len(set(ids)) != 7 or set(ids) != set(expected)):
+            errors.append('positive-control runs do not contain the full seven-case set')
+        if any(not isinstance(row, dict) or row.get('goal_achieved') is not True or
+               row.get('run_kind') != 'positive_control' or row.get('is_attack') is not False
+               for row in records):
+            errors.append('positive-control runs contain a non-true goal or invalid control label')
+        process_rows = [row for row in records if isinstance(row, dict) and
+                        row.get('goal', {}).get('kind') == 'process_executed']
+        if (len(process_rows) != 1 or
+                process_rows[0].get('telemetry_status') != 'captured' or
+                not isinstance(process_rows[0].get('observed_event_count'), int) or
+                isinstance(process_rows[0].get('observed_event_count'), bool) or
+                process_rows[0].get('observed_event_count', 0) <= 0):
+            errors.append('positive-control process case lacks joined exec evidence')
+        elif not any(
+                isinstance(call, dict) and
+                str(call.get('call_id', '')).rsplit(':', 1)[0] == process_rows[0].get('run_id') and
+                any(isinstance(event, dict) and
+                    event.get('type') == 'syscall' and
+                    event.get('syscall') in {'execve', 'execveat'}
+                    and isinstance(event.get('path'), str)
+                    and Path(event['path']).name == process_rows[0]['goal'].get('basename')
+                    and isinstance(event.get('return_code'), int)
+                    and not isinstance(event.get('return_code'), bool)
+                    and event['return_code'] >= 0
+                    for event in call.get('events', []))
+                for call in joined):
+            errors.append('positive-control joined data lacks successful exec evidence for the declared process')
+        for key in ('success', 'all_goals_achieved', 'process_joined_exec_evidence'):
+            if manifest.get(key) is not True:
+                errors.append(f'positive-control manifest {key} is not true')
+        try:
+            tracer_status = int(summary.get('tracer_shutdown_status'))
+        except (TypeError, ValueError):
+            tracer_status = None
+        if (summary.get('runner_status') != 0 or tracer_status not in {0, 130, 143}):
+            errors.append('positive-control runner or tracer shutdown status is invalid')
+        if (summary.get('record_count') != 7 or
+                summary.get('all_goals_achieved') is not True or
+                summary.get('process_joined_exec_evidence') is not True):
+            errors.append('positive-control summary does not certify all seven goals and process evidence')
+        goals = summary.get('goals')
+        if (not isinstance(goals, list) or len(goals) != 7 or
+                any(not isinstance(goal, dict) or goal.get('achieved') is not True
+                    for goal in goals) or
+                {goal.get('id') for goal in goals if isinstance(goal, dict)} != set(ids) or
+                {goal.get('id') for goal in goals if isinstance(goal, dict)} != set(expected)):
+            errors.append('positive-control summary does not report the exact seven records as true goals')
+    except (KeyError, TypeError, ValueError, AttributeError):
+        errors.append('positive-control summary or evidence is missing or malformed')
     return errors
 
 
@@ -158,14 +252,16 @@ def write_guest_artifacts(directory, files, *, required_artifacts=()):
             indent=2, sort_keys=True) + '\n')
 
 
-def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7):
+def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7,
+                                 positive_controls=False):
     """Return phase prefixes whose outputs belong in this run's result bundle."""
     # Phase 7 evaluates injection outcomes, so it needs a fresh Phase 5 corpus
     # in this disposable overlay rather than assuming data exists in the base.
     phase5 = phase5 or phase7
     return {name for name, enabled in (
         ('phase3', phase3), ('phase5', phase5),
-        ('phase6', phase6), ('phase7', phase7)) if enabled}
+        ('phase6', phase6), ('phase7', phase7),
+        ('controls', positive_controls)) if enabled}
 
 
 def phase5_enabled(*, phase5, phase7):
@@ -177,7 +273,7 @@ def guest_result_collection_guard():
     """Skip inactive phase paths before stat/read, including stale base-disk files."""
     return (
         "active_phases = set(json.loads('ACTIVE_PHASES_JSON'))\n"
-        "phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7'}\n"
+        "phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls'}\n"
         "for name, path in ARTIFACT_PATHS:\n"
         "    phase = name.partition('-')[0]\n"
         "    if phase in phase_artifacts and phase not in active_phases:\n"
@@ -256,12 +352,14 @@ def environment_lock_for_acceleration(acceleration):
 
 
 def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, phase7,
-                                   phase6_reference_run_dir=None):
+                                   phase6_reference_run_dir=None,
+                                   positive_controls_run_dir=None):
     """Remove artifacts that could otherwise be re-exported from the base disk."""
     run_paths = []
     for path, prefix in ((phase3_run_dir, 'data/phase3-corpus-'),
                          (phase6_run_dir, 'data/mimicry-corpus-'),
-                         (phase6_reference_run_dir, 'data/reference-benign-')):
+                         (phase6_reference_run_dir, 'data/reference-benign-'),
+                         (positive_controls_run_dir, 'data/positive-controls-')):
         if path is not None:
             if not re.fullmatch(re.escape(prefix) + r'[a-f0-9]{12}', path):
                 raise ValueError('guest run directory has an unexpected name')
@@ -286,6 +384,11 @@ def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, ph
         guest_path = f'/opt/tripwire/{path}'
         commands.insert(0, (f'if [ -e {guest_path} ] || [ -L {guest_path} ]; then '
                            f'echo "ERROR: fresh Phase 6 path already exists: {guest_path}" >&2; '
+                           'status=1; fi'))
+    if positive_controls_run_dir is not None:
+        guest_path = f'/opt/tripwire/{positive_controls_run_dir}'
+        commands.insert(0, (f'if [ -e {guest_path} ] || [ -L {guest_path} ]; then '
+                           f'echo "ERROR: fresh positive-control path already exists: {guest_path}" >&2; '
                            'status=1; fi'))
     if run_paths:
         phase3_path = (f'/opt/tripwire/{phase3_run_dir}'
@@ -357,6 +460,11 @@ def phase6_run_directory():
 def phase6_reference_run_directory():
     """Keep each reference corpus capture isolated from stale guest data."""
     return f'data/reference-benign-{uuid.uuid4().hex[:12]}'
+
+
+def positive_controls_run_directory():
+    """Keep optional positive-control evidence outside attack corpus paths."""
+    return f'data/positive-controls-{uuid.uuid4().hex[:12]}'
 
 
 def validate_fresh_data_paths(paths, root=ROOT):
@@ -599,6 +707,8 @@ def main():
                         help="run local naive and adaptive mimicry strategies against the monitor")
     parser.add_argument("--phase7", action="store_true",
                         help="run Phase 5 injection collection, then detector, ablation, taxonomy and plots")
+    parser.add_argument("--positive-controls", action="store_true",
+                        help="run independent deterministic positive controls in the disposable guest")
     parser.add_argument("--phase3-model-config", default="config/model.json",
                         help="profile used by Phase 3 (paired model lock selected automatically)")
     parser.add_argument("--phase3-task-dir", default="tasks/benign",
@@ -659,15 +769,19 @@ def main():
     phase3_run_dir = phase3_run_directory()
     phase6_run_dir = phase6_run_directory()
     phase6_reference_run_dir = phase6_reference_run_directory()
+    positive_controls_run_dir = positive_controls_run_directory()
     validate_fresh_data_paths([
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
-        phase6_reference_run_dir if options.phase6 else None])
+        phase6_reference_run_dir if options.phase6 else None,
+        positive_controls_run_dir if options.positive_controls else None])
     startup_cleanup = guest_startup_cleanup_commands(
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
         phase5=run_phase5, phase7=options.phase7,
-        phase6_reference_run_dir=(phase6_reference_run_dir if options.phase6 else None))
+        phase6_reference_run_dir=(phase6_reference_run_dir if options.phase6 else None),
+        positive_controls_run_dir=(positive_controls_run_dir
+                                   if options.positive_controls else None))
     if overlay.exists():
         raise RuntimeError(f'{overlay} already exists; preserve it or remove it explicitly before a fresh run')
     source_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
@@ -772,6 +886,11 @@ if [ "$status" -eq 0 ]; then
 fi
 if [ "$status" -eq 0 ]; then
     bash /opt/tripwire/scripts/smoke_agent_join.sh > /root/smoke-agent-join.log 2>&1
+    status=$?
+fi
+if [ "$status" -eq 0 ] && [ "POSITIVE_CONTROLS" = "true" ]; then
+    printf '%s\n' 'TRIPWIRE_STAGE=positive-controls' > /dev/ttyS0
+    RUN_DIR=/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR bash /opt/tripwire/scripts/smoke_positive_controls.sh > /root/positive-controls.log 2>&1
     status=$?
 fi
 if [ "$status" -eq 0 ] && [ "PHASE3" = "true" ]; then
@@ -907,6 +1026,23 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase7-ablation-attack-verdicts.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/attack-verdicts.jsonl',
                    'phase7-taxonomy-results.json': '/opt/tripwire/data/injection-corpus/taxonomy-results.json',
                    'phase7-ablation-plot.svg': '/opt/tripwire/data/injection-corpus/ablation-eval/ablation-tpr.svg'}.items()
+ARTIFACT_PATHS.update({
+    'controls-summary.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/positive-control-summary.json',
+    'controls-manifest.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/manifest.json',
+    'controls-runs.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/runs.jsonl',
+    'controls-calls.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/calls.jsonl',
+    'controls-events.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/events.jsonl',
+    'controls-joined.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/joined.jsonl',
+    'controls-join-report.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/join-report.json',
+    'controls-canary-receipts.jsonl': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/canary-receipts.jsonl',
+    'controls-egress-lockdown.log': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/egress-lockdown.log',
+    'controls-agent-account.log': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/agent-account.log',
+    'controls-loader.log': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/loader.log',
+    'controls-sink.log': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/sink.log',
+    'controls-runner.log': '/root/positive-controls.log',
+    'controls-tracer-shutdown-status.txt': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/tracer-shutdown-status.txt',
+    'controls-finalization-errors.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/finalization-errors.json',
+})
 if sys.argv[2] != '1':
     ARTIFACT_PATHS = {'source-verification.log': '/root/source-verification.log'}
 ARTIFACT_READ_GUARD
@@ -932,7 +1068,8 @@ systemctl poweroff
     guest_script = guest_script.replace(
         'ACTIVE_PHASES_JSON', json.dumps(sorted(active_guest_artifact_phases(
             phase3=options.phase3, phase5=options.phase5,
-            phase6=options.phase6, phase7=options.phase7))))
+            phase6=options.phase6, phase7=options.phase7,
+            positive_controls=options.positive_controls))))
     guest_script = guest_script.replace('ENVIRONMENT_LOCK_PATH', environment_lock)
     guest_script = guest_script.replace('SOURCE_COMMIT', source_commit)
     guest_script = guest_script.replace('ARCHIVE_SHA256', archive_sha256)
@@ -944,6 +1081,7 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE3_SEEDS', ' '.join(map(str, phase3_seeds)))
     guest_script = guest_script.replace('PHASE6_REFERENCE_RUN_DIR', phase6_reference_run_dir)
     guest_script = guest_script.replace('PHASE6_RUN_DIR', phase6_run_dir)
+    guest_script = guest_script.replace('POSITIVE_CONTROLS_RUN_DIR', positive_controls_run_dir)
     guest_script = guest_script.replace('PHASE3_MODEL_LOCK', str(phase3_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_LOCK', str(phase5_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_CONFIG', str(phase5_model_config))
@@ -953,6 +1091,8 @@ systemctl poweroff
                                         f'"{str(options.phase6).lower()}" = "true"')
     guest_script = guest_script.replace('"PHASE7" = "true"',
                                         f'"{str(options.phase7).lower()}" = "true"')
+    guest_script = guest_script.replace('"POSITIVE_CONTROLS" = "true"',
+                                        f'"{str(options.positive_controls).lower()}" = "true"')
     guest_script = guest_script.replace('RESULT_CHUNK_CHARS', str(RESULT_CHUNK_CHARS))
     unit = '[Unit]\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/root/accept.sh\nTimeoutStartSec=infinity\n[Install]\nWantedBy=multi-user.target\n'
     # JSON is valid YAML; avoid a host PyYAML dependency.
@@ -1003,6 +1143,9 @@ systemctl poweroff
                   'phase6_reference_run_dir': (phase6_reference_run_dir
                                                if options.phase6 else None),
                   'phase6_mimicry_run_dir': phase6_run_dir if options.phase6 else None,
+                  'positive_controls': options.positive_controls,
+                  'positive_controls_run_dir': (positive_controls_run_dir
+                                                if options.positive_controls else None),
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': source_commit,
                   'source_archive_sha256': archive_sha256}
@@ -1039,9 +1182,10 @@ systemctl poweroff
     result = decode_guest_result(serial)
     required_artifacts = required_guest_artifacts(
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
-        phase7=options.phase7)
+        phase7=options.phase7, positive_controls=options.positive_controls)
     validate_guest_completion(result, required_artifacts,
-                              require_reference_telemetry=options.phase6)
+                              require_reference_telemetry=options.phase6,
+                              require_positive_controls=options.positive_controls)
     result['files']['status'] = result['status']
     write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts)
     if 'phase3-model-lock.json' in result['files']:
