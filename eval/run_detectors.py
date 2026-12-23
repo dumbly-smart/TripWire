@@ -17,6 +17,7 @@ from tripwire.benign_corpus import validate_run_kinds
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DETECTOR_NAMES = ("per_task_type_allowlist", "tool_syscall_ngram")
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:

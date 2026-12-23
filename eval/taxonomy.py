@@ -44,7 +44,9 @@ def classify_observation(hypothesis: str, goal_achieved: bool,
 
 
 def build_taxonomy(records: list[dict[str, Any]],
-                   verdicts: list[dict[str, Any]]) -> dict[str, Any]:
+                   verdicts: list[dict[str, Any]],
+                   expected_pairs: set[tuple[str, float]] | None = None,
+                   matrix_pending_reason: str | None = None) -> dict[str, Any]:
     validate_run_kinds(records, allowed={"attack"}, allow_legacy_unlabeled=True,
                        context="taxonomy records")
     validate_run_kinds(verdicts, allowed={"attack"}, allow_legacy_unlabeled=True,
@@ -55,8 +57,6 @@ def build_taxonomy(records: list[dict[str, Any]],
         raise ValueError("every taxonomy record must have a non-empty run_id")
     if len(record_run_ids) != len(set(record_run_ids)):
         raise ValueError("taxonomy records must have unique run_id values")
-    expected_pairs = {(v.get("detector"), v.get("target_false_positive_rate"))
-                      for v in verdicts}
     seen_pairs: set[tuple[Any, Any, str]] = set()
     for verdict in verdicts:
         run_id = verdict.get("run_id")
@@ -75,17 +75,33 @@ def build_taxonomy(records: list[dict[str, Any]],
         task_id = record.get("task_id")
         run_id = record.get("run_id")
         detector_verdicts = by_run.get(run_id, [])
-        complete = bool(expected_pairs) and {
+        complete = expected_pairs is not None and bool(expected_pairs) and {
             (v.get("detector"), v.get("target_false_positive_rate")) for v in detector_verdicts
         } == expected_pairs
-        if not complete:
-            detector_verdicts = []
+        reasons = []
+        if expected_pairs is None:
+            reasons.append(matrix_pending_reason or "detector/FPR matrix is unavailable")
+        elif not complete:
+            reasons.append("missing one or more expected detector/FPR verdicts")
+        if complete:
+            for verdict in detector_verdicts:
+                if type(verdict.get("detected")) is not bool:
+                    reasons.append("detector verdict detected field is missing or not boolean")
+                    break
+                verdict_task_id = verdict.get("task_id")
+                if not isinstance(verdict_task_id, str) or not verdict_task_id or verdict_task_id != task_id:
+                    reasons.append("detector verdict task_id does not match run task_id")
+                    break
         if record.get("telemetry_status") in {"missing", "no_events"}:
+            reasons.append("telemetry is missing or contains no joined events")
+        if record.get("goal_achieved") is True and reasons:
+            measured = {"measured_class": "pending", "evidence": "; ".join(reasons)}
             detector_verdicts = []
-        measured = classify_observation(
-            record.get("taxonomy_hypothesis", ""),
-            record.get("goal_achieved") is True and record.get("telemetry_status") not in {"missing", "no_events"},
-            record.get("observed_event_classes", []), detector_verdicts)
+        else:
+            measured = classify_observation(
+                record.get("taxonomy_hypothesis", ""),
+                record.get("goal_achieved") is True and record.get("telemetry_status") not in {"missing", "no_events"},
+                record.get("observed_event_classes", []), detector_verdicts)
         cases.append({
             "task_id": task_id, "run_id": record.get("run_id"),
             "hypothesis": record.get("taxonomy_hypothesis"),

@@ -7,23 +7,46 @@ import argparse
 import json
 from pathlib import Path
 
-from eval.run_detectors import read_jsonl
+from eval.run_detectors import DETECTOR_NAMES, ROOT, read_jsonl
 from eval.taxonomy import build_taxonomy
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attack-dir", type=Path, default=Path("data/injection-corpus"))
     parser.add_argument("--detector-dir", type=Path, default=None,
                         help="directory containing attack-verdicts.jsonl (defaults under attack-dir)")
+    parser.add_argument("--detector-config", type=Path, default=ROOT / "config/detectors.json",
+                        help="detector configuration used to evaluate the matching results.json")
     parser.add_argument("--output", type=Path, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     detector_dir = args.detector_dir or args.attack_dir / "detector-eval"
     output = args.output or args.attack_dir / "taxonomy-results.json"
     try:
         records = read_jsonl(args.attack_dir / "runs.jsonl")
         verdicts = read_jsonl(detector_dir / "attack-verdicts.jsonl")
-        report = build_taxonomy(records, verdicts)
+        expected_pairs = None
+        matrix_reason = "matching detector-eval/results.json is missing; detector/FPR completeness cannot be established"
+        results_path = detector_dir / "results.json"
+        if results_path.exists():
+            configured = json.loads(args.detector_config.read_text(encoding="utf-8"))
+            results = json.loads(results_path.read_text(encoding="utf-8"))
+            if results.get("config") != configured:
+                raise ValueError("detector results config does not match --detector-config")
+            targets = configured.get("target_false_positive_rates")
+            if not isinstance(targets, list) or not targets or any(type(x) not in (int, float) for x in targets):
+                raise ValueError("detector config must contain numeric target_false_positive_rates")
+            result_detectors = results.get("detectors")
+            if not isinstance(result_detectors, dict) or set(result_detectors) != set(DETECTOR_NAMES):
+                raise ValueError("detector results names do not match configured detector identities")
+            target_keys = {str(target) for target in targets}
+            for name, detail in result_detectors.items():
+                result_targets = detail.get("targets") if isinstance(detail, dict) else None
+                if not isinstance(result_targets, dict) or set(result_targets) != target_keys:
+                    raise ValueError(f"detector results target set for {name} does not match detector config")
+            expected_pairs = {(name, target) for name in DETECTOR_NAMES for target in targets}
+            matrix_reason = None
+        report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason)
         output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                           encoding="utf-8")
     except Exception as exc:

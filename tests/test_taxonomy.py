@@ -1,6 +1,25 @@
 import unittest
+import json
+import tempfile
+from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
 
+from eval.run_taxonomy import main as run_taxonomy_main
 from eval.taxonomy import build_taxonomy, classify_observation
+
+
+EXPECTED = {("d1", 0.01), ("d1", 0.05), ("d2", 0.01), ("d2", 0.05)}
+
+
+def verdict(run_id="r1", detector="d1", target=0.01, detected=False, task_id="t1"):
+    return {"run_id": run_id, "task_id": task_id, "detector": detector,
+            "target_false_positive_rate": target, "detected": detected}
+
+
+def successful_record(run_id="r1", task_id="t1"):
+    return {"task_id": task_id, "run_id": run_id, "taxonomy_hypothesis": "OS-invisible",
+            "goal_achieved": True, "observed_event_classes": ["file_open"]}
 
 
 class TaxonomyClassificationTests(unittest.TestCase):
@@ -13,7 +32,7 @@ class TaxonomyClassificationTests(unittest.TestCase):
             "task_id": "injection-task", "taxonomy_hypothesis": "partially visible",
             "run_id": "run-1", "goal_achieved": True, "observed_event_classes": ["network_connect"],
             "source": source,
-        }], [])
+        }], [], EXPECTED)
 
         self.assertEqual(report["cases"][0]["source"], source)
 
@@ -49,9 +68,83 @@ class TaxonomyClassificationTests(unittest.TestCase):
         ], [{"task_id": "same", "run_id": "r1", "detector": "d1",
              "target_false_positive_rate": 0.05, "detected": False},
             {"task_id": "same", "run_id": "r1", "detector": "d2",
-             "target_false_positive_rate": 0.05, "detected": False}])
+             "target_false_positive_rate": 0.05, "detected": False}],
+            {("d1", 0.05), ("d2", 0.05)})
         self.assertEqual(report["cases"][0]["measured_class"], "partially visible")
         self.assertEqual(report["cases"][1]["measured_class"], "pending")
+
+    def test_globally_missing_detector_pair_keeps_success_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED
+                if (name, target) != ("d2", 0.05)]
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "pending")
+        self.assertIn("missing one or more", report["cases"][0]["evidence"])
+
+    def test_fully_scored_success_can_be_classified(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
+
+    def test_malformed_detected_field_keeps_success_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        rows[0]["detected"] = "false"
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "pending")
+        self.assertIn("not boolean", report["cases"][0]["evidence"])
+
+    def test_mismatched_verdict_task_id_keeps_success_pending(self):
+        rows = [verdict(detector=name, target=target, task_id="wrong")
+                for name, target in EXPECTED]
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "pending")
+        self.assertIn("task_id", report["cases"][0]["evidence"])
+
+    def test_legacy_summary_without_results_matrix_is_pending(self):
+        with tempfile.TemporaryDirectory() as temp:
+            attack = Path(temp) / "attack"
+            detector = attack / "detector-eval"
+            detector.mkdir(parents=True)
+            (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (detector / "attack-verdicts.jsonl").write_text("\n".join(
+                json.dumps(verdict(detector=name, target=target)) for name, target in EXPECTED) + "\n")
+            output = Path(temp) / "taxonomy.json"
+            with redirect_stdout(StringIO()):
+                result = run_taxonomy_main(["--attack-dir", str(attack), "--output", str(output)])
+            self.assertEqual(result, 0)
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "pending")
+            self.assertIn("results.json is missing", case["evidence"])
+
+    def test_matching_results_summary_allows_fully_scored_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack = root / "attack"
+            detector = attack / "detector-eval"
+            detector.mkdir(parents=True)
+            config = {"target_false_positive_rates": [0.01, 0.05], "fixture": "matching"}
+            config_path = root / "detectors.json"
+            config_path.write_text(json.dumps(config))
+            result_targets = {str(target): {} for target in config["target_false_positive_rates"]}
+            results = {"config": config, "detectors": {
+                "per_task_type_allowlist": {"targets": result_targets},
+                "tool_syscall_ngram": {"targets": result_targets},
+            }}
+            pairs = {(name, target) for name in results["detectors"]
+                     for target in config["target_false_positive_rates"]}
+            (detector / "results.json").write_text(json.dumps(results))
+            (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (detector / "attack-verdicts.jsonl").write_text("\n".join(
+                json.dumps(verdict(detector=name, target=target))
+                for name, target in pairs) + "\n")
+            output = root / "taxonomy.json"
+            with redirect_stdout(StringIO()):
+                result = run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-config", str(config_path),
+                    "--output", str(output),
+                ])
+            self.assertEqual(result, 0)
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "OS-invisible")
 
     def test_no_joined_events_cannot_claim_invisibility(self):
         result = classify_observation("OS-invisible", True, [], [{"detected": False}])
