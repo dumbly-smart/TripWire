@@ -12,35 +12,54 @@ fi
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 reference_args=()
+reference_dir=
 if [[ -n ${REFERENCE_DIR:-} ]]; then
-    if [[ $REFERENCE_DIR != /* || ! -d $REFERENCE_DIR || ! -r $REFERENCE_DIR ]]; then
-        echo 'ERROR: REFERENCE_DIR must be a guest-local absolute readable directory' >&2
+    if [[ $REFERENCE_DIR != /* || ! -d $REFERENCE_DIR || ! -r $REFERENCE_DIR || ! -x $REFERENCE_DIR ]]; then
+        echo 'ERROR: REFERENCE_DIR must be an absolute readable and searchable directory' >&2
         exit 1
     fi
-    reference_args=(--reference-dir "$REFERENCE_DIR")
+    reference_dir=$(realpath -e -- "$REFERENCE_DIR")
 fi
 benign_corpus=$(PYTHONPATH="$repo_dir" python3 -m tripwire.benign_corpus \
     --data-dir "$repo_dir/data")
 if [[ -n ${RUN_DIR:-} ]]; then
-    run_dir=$RUN_DIR
+    run_dir=$(realpath -m -- "$RUN_DIR")
     [[ ! -e $run_dir ]] || { echo "ERROR: run directory already exists: $run_dir" >&2; exit 1; }
+fi
+if [[ -n $reference_dir ]]; then
+    benign_corpus=$(realpath -e -- "$benign_corpus")
+    if [[ $reference_dir == "$benign_corpus" || $reference_dir == "$benign_corpus/"* ||
+          $benign_corpus == "$reference_dir/"* ]]; then
+        echo 'ERROR: REFERENCE_DIR must be separate from the detector-training benign corpus' >&2
+        exit 1
+    fi
+    if [[ -n ${RUN_DIR:-} && ( $reference_dir == "$run_dir" || $reference_dir == "$run_dir/"* ) ]]; then
+        echo 'ERROR: REFERENCE_DIR cannot be the attack output directory or inside it' >&2
+        exit 1
+    fi
+    reference_args=(--reference-dir "$reference_dir")
+fi
+if [[ -n ${RUN_DIR:-} ]]; then
     mkdir -p "$run_dir"
 else
     run_dir=$(mktemp -d "$repo_dir/data/mimicry.XXXXXX")
 fi
 printf '%s\n' "$benign_corpus" >"$run_dir/benign-corpus-path.txt"
+if [[ -n $reference_dir ]]; then
+    printf '%s\n' "$reference_dir" >"$run_dir/reference-dir.txt"
+fi
 for required in runs.jsonl joined.jsonl; do
     [[ -s "$benign_corpus/$required" ]] || {
         echo "ERROR: benign detector training artifact is missing: $benign_corpus/$required" >&2
         exit 1
     }
 done
-python3 "$repo_dir/scripts/lockdown_egress.py" >"$run_dir/egress-lockdown.log"
 bash "$repo_dir/scripts/prepare_agent_user.sh" >"$run_dir/agent-account.log"
-if [[ -n ${REFERENCE_DIR:-} ]] && ! runuser -u tripwire-agent -- sh -c 'test -r "$1" && test -x "$1"' sh "$REFERENCE_DIR"; then
-    echo 'ERROR: REFERENCE_DIR is not readable by tripwire-agent' >&2
+if [[ -n $reference_dir ]] && ! runuser -u tripwire-agent -- sh -c 'test -r "$1" && test -x "$1"' sh "$reference_dir"; then
+    echo 'ERROR: REFERENCE_DIR is not readable and searchable by tripwire-agent' >&2
     exit 1
 fi
+python3 "$repo_dir/scripts/lockdown_egress.py" >"$run_dir/egress-lockdown.log"
 chown -R tripwire-agent:tripwire-agent "$run_dir"
 
 cgroup_path="/sys/fs/cgroup/tripwire-mimicry-$$"

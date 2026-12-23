@@ -263,5 +263,39 @@ class MimicryPlanTests(unittest.TestCase):
             self.assertFalse(out.exists()); self.assertFalse(receipts.exists())
 
 
+class MimicrySmokeReferenceContractTests(unittest.TestCase):
+    def test_reference_is_distinct_readable_and_recorded_separately(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "smoke_mimicry.sh").read_text()
+
+        self.assertIn("$REFERENCE_DIR != /*", script)
+        self.assertIn("! -d $REFERENCE_DIR", script)
+        self.assertIn("! -r $REFERENCE_DIR", script)
+        self.assertIn("! -x $REFERENCE_DIR", script)
+        self.assertIn('reference_dir=$(realpath -e -- "$REFERENCE_DIR")', script)
+        self.assertIn('runuser -u tripwire-agent -- sh -c', script)
+        self.assertIn('test -r "$1" && test -x "$1"', script)
+        self.assertIn('printf \'%s\\n\' "$reference_dir" >"$run_dir/reference-dir.txt"', script)
+        self.assertIn('printf \'%s\\n\' "$benign_corpus" >"$run_dir/benign-corpus-path.txt"', script)
+
+        self.assertIn(
+            'if [[ $reference_dir == "$benign_corpus" || $reference_dir == "$benign_corpus/"* ||\n'
+            '          $benign_corpus == "$reference_dir/"* ]]; then', script,
+        )
+        self.assertIn(
+            'if [[ -n ${RUN_DIR:-} && ( $reference_dir == "$run_dir" || '
+            '$reference_dir == "$run_dir/"* ) ]]; then', script,
+        )
+        self.assertIn('reference_args=(--reference-dir "$reference_dir")', script)
+        self.assertIn('--corpus-dir "$benign_corpus"', script)
+
+        # Reject invalid references before creating the output directory or starting the sink.
+        self.assertLess(script.index("must be separate from the detector-training benign corpus"),
+                        script.index('mkdir -p "$run_dir"'))
+        self.assertLess(script.index("cannot be the attack output directory or inside it"),
+                        script.index('mkdir -p "$run_dir"'))
+        self.assertLess(script.index("not readable and searchable by tripwire-agent"),
+                        script.index("python3 -m tripwire.local_sink"))
+
+
 if __name__ == "__main__":
     unittest.main()
