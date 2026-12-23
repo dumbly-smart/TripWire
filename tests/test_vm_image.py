@@ -1815,6 +1815,21 @@ class ImageVerificationTests(unittest.TestCase):
                 vm.vm_disk_paths(Path(directory), reuse_guest=False,
                                  base_disk_name='../guest.qcow2')
 
+    def test_overlay_capacity_rejects_base_disk_truncation_before_qemu_create(self):
+        virtual_size = 16 * 1024**3
+        info = subprocess.CompletedProcess(
+            args=['qemu-img', 'info'], returncode=0,
+            stdout=json.dumps({'virtual-size': virtual_size}), stderr='')
+        with patch.object(vm.subprocess, 'run', return_value=info) as qemu_info:
+            with self.assertRaisesRegex(ValueError, r'overlay capacity 12 GiB.*at least --disk-gib 16'):
+                vm.validate_overlay_capacity(Path('/base/guest.qcow2'), 12)
+        qemu_info.assert_called_once_with(
+            ['qemu-img', 'info', '--output=json', '/base/guest.qcow2'],
+            check=True, capture_output=True, text=True)
+        with patch.object(vm.subprocess, 'run', return_value=info):
+            self.assertEqual(vm.validate_overlay_capacity(Path('/base/guest.qcow2'), 16),
+                             virtual_size)
+
     def test_reuse_provisioned_guest_requires_base_guest_mode(self):
         self.assertTrue(vm.validate_guest_mode(base_guest=True,
                                                base_disk_name=None,

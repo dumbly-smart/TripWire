@@ -1578,6 +1578,27 @@ def vm_disk_paths(vm_dir, reuse_guest, overlay_name=None, base_disk_name=None):
     return vm_dir / IMAGE, vm_dir / (overlay_name or 'guest.qcow2')
 
 
+def validate_overlay_capacity(base_disk, disk_gib):
+    """Reject overlays that truncate the selected base guest virtual disk."""
+    result = subprocess.run(
+        ['qemu-img', 'info', '--output=json', str(base_disk)],
+        check=True, capture_output=True, text=True)
+    try:
+        info = json.loads(result.stdout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'cannot read base disk virtual size for {base_disk}') from exc
+    virtual_size = info.get('virtual-size') if isinstance(info, dict) else None
+    if type(virtual_size) is not int or virtual_size <= 0:
+        raise ValueError(f'qemu-img returned an invalid virtual size for {base_disk}')
+    capacity = disk_gib * 1024**3
+    if capacity < virtual_size:
+        required_gib = (virtual_size + 1024**3 - 1) // 1024**3
+        raise ValueError(
+            f'overlay capacity {disk_gib} GiB is smaller than base disk virtual size '
+            f'{virtual_size} bytes; use at least --disk-gib {required_gib}')
+    return virtual_size
+
+
 def provenance_archive_path(vm_dir, disk_path):
     """Name an immutable provenance record after the disk it describes."""
     return Path(vm_dir) / f'provenance-{Path(disk_path).stem}.json'
@@ -1857,6 +1878,10 @@ def main():
                                        base_disk_name=options.base_disk_name)
     if options.base_disk_name and not base_disk.is_file():
         raise RuntimeError(f"custom base disk does not exist: {base_disk}")
+    try:
+        validate_overlay_capacity(base_disk, disk_gib)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        parser.error(f"refusing VM launch: {exc}")
     seed = VM / 'seed'
     seed.mkdir(exist_ok=True)
     seed_iso = VM / 'nocloud-seed.iso'
