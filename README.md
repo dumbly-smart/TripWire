@@ -229,6 +229,23 @@ They are excluded from model benign and attack taxonomy denominators.
 sudo bash scripts/smoke_positive_controls.sh
 ```
 
+To run the host-managed disposable-VM workflow from the repository root, use
+the launcher with an unused overlay name:
+
+```sh
+python3 scripts/run_phase0_vm.py --positive-controls --overlay-name guest-controls.qcow2
+```
+
+The launcher runs the controls inside its isolated guest, exports the run
+artifacts under `data/vm/runs/<run-id>/`, and accepts the output only when all
+seven scripted goal checks, the required joined process evidence, and the
+positive-control labels agree. If reusing an already accepted, provisioned
+guest base, add `--base-guest --reuse-provisioned-base`; keep the overlay name
+new for each run. The generated `COMPLETE.json` records that the launcher
+accepted the required artifacts and lists their exported filenames. It does
+not show that a model followed an injection, establish attack success for a
+model-generated run, or measure injection robustness.
+
 Both optional scripts are present but have not passed guest acceptance; there
 is no joined reference trace or positive-control experiment data currently
 recorded. Scripted calls alone are not reference traces. Keep reference and
