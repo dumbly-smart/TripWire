@@ -809,6 +809,7 @@ class ImageVerificationTests(unittest.TestCase):
             'controls-manifest.json': json.dumps(manifest),
             'controls-runs.jsonl': ''.join(json.dumps(row) + '\n' for row in records),
             'controls-joined.jsonl': ''.join(json.dumps(row) + '\n' for row in joined),
+            'controls-tracer-shutdown-status.txt': '130\n',
         }
 
     def test_positive_control_completion_rejects_missing_and_invalid_summary(self):
@@ -839,17 +840,71 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(result['status'], 0)
 
+    def test_positive_control_full_required_bundle_creates_completion_marker(self):
+        required = vm.required_guest_artifacts(positive_controls=True)
+        files = {name: 'ok\n' for name in required}
+        files.update(self.positive_control_files())
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, required, require_positive_controls=True,
+            error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        self.assertEqual(result['status'], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files['status'] = result['status']
+            vm.write_guest_artifacts(root, files, required_artifacts=required)
+            marker = json.loads((root / 'COMPLETE.json').read_text())
+            self.assertEqual(marker['status'], 0)
+            self.assertTrue(required.issubset(marker['artifacts']))
+
+    def test_positive_control_tracer_sidecar_must_be_valid_and_match_summary(self):
+        required = vm.required_guest_artifacts(positive_controls=True)
+        for mutation in ('missing', 'malformed', 'mismatch'):
+            with self.subTest(mutation=mutation), \
+                    tempfile.TemporaryDirectory() as directory:
+                files = {name: 'ok\n' for name in required}
+                files.update(self.positive_control_files())
+                files['controls-runner.log'] = 'positive-control diagnostics\n'
+                if mutation == 'missing':
+                    del files['controls-tracer-shutdown-status.txt']
+                elif mutation == 'malformed':
+                    files['controls-tracer-shutdown-status.txt'] = '130 extra\n'
+                else:
+                    files['controls-tracer-shutdown-status.txt'] = '143\n'
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, require_positive_controls=True,
+                    error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
+                files['status'] = result['status']
+                root = Path(directory)
+                vm.write_guest_artifacts(root, files, required_artifacts=required,
+                                         complete=False)
+                vm.write_guest_completion_marker(root, files, required)
+                self.assertEqual((root / 'controls-runner.log').read_text(),
+                                 'positive-control diagnostics\n')
+                self.assertFalse((root / 'COMPLETE.json').exists())
+
     def test_positive_control_completion_rejects_mismatched_summary_and_manifest(self):
-        for mismatch in ('run_count', 'runner_status', 'goal_ids', 'exec_path', 'exec_status'):
+        for mismatch in ('run_count', 'runner_status', 'runner_status_bool',
+                         'tracer_status_bool', 'tracer_status_float',
+                         'goal_ids', 'exec_path', 'exec_status'):
             with self.subTest(mismatch=mismatch):
                 files = self.positive_control_files()
                 if mismatch == 'run_count':
                     manifest = json.loads(files['controls-manifest.json'])
                     manifest['run_count'] = 6
                     files['controls-manifest.json'] = json.dumps(manifest)
-                elif mismatch == 'runner_status':
+                elif mismatch in {'runner_status', 'runner_status_bool'}:
                     summary = json.loads(files['controls-summary.json'])
-                    summary['runner_status'] = 1
+                    summary['runner_status'] = (False if mismatch == 'runner_status_bool' else 1)
+                    files['controls-summary.json'] = json.dumps(summary)
+                elif mismatch in {'tracer_status_bool', 'tracer_status_float'}:
+                    summary = json.loads(files['controls-summary.json'])
+                    summary['tracer_shutdown_status'] = (
+                        False if mismatch == 'tracer_status_bool' else 130.9)
                     files['controls-summary.json'] = json.dumps(summary)
                 elif mismatch == 'goal_ids':
                     summary = json.loads(files['controls-summary.json'])

@@ -878,12 +878,21 @@ def validate_positive_control_bundle(files):
         for key in ('success', 'all_goals_achieved', 'process_joined_exec_evidence'):
             if manifest.get(key) is not True:
                 errors.append(f'positive-control manifest {key} is not true')
-        try:
-            tracer_status = int(summary.get('tracer_shutdown_status'))
-        except (TypeError, ValueError):
-            tracer_status = None
-        if (summary.get('runner_status') != 0 or tracer_status not in {0, 130, 143}):
+        tracer_status = summary.get('tracer_shutdown_status')
+        sidecar_text = files.get('controls-tracer-shutdown-status.txt')
+        sidecar_status = None
+        if not isinstance(sidecar_text, str):
+            errors.append('positive-control tracer shutdown status sidecar is missing')
+        elif re.fullmatch(r'(?:0|130|143)\n?', sidecar_text):
+            sidecar_status = sidecar_text.rstrip('\n')
+        else:
+            errors.append('positive-control tracer shutdown status sidecar is malformed')
+        runner_status = summary.get('runner_status')
+        if (type(runner_status) is not int or runner_status != 0 or
+                type(tracer_status) is not str or tracer_status not in {'0', '130', '143'}):
             errors.append('positive-control runner or tracer shutdown status is invalid')
+        elif sidecar_status is not None and sidecar_status != tracer_status:
+            errors.append('positive-control tracer shutdown sidecar does not match summary')
         if (summary.get('record_count') != 7 or
                 summary.get('all_goals_achieved') is not True or
                 summary.get('process_joined_exec_evidence') is not True):
