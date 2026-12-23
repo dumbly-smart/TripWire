@@ -556,6 +556,9 @@ class ImageVerificationTests(unittest.TestCase):
             lock_path.write_text('[]')
             with self.assertRaisesRegex(ValueError, 'not an object'):
                 vm.read_model_lock_inputs(config_path, lock_path)
+            lock_path.write_text('null')
+            with self.assertRaisesRegex(ValueError, 'not an object'):
+                vm.read_model_lock_inputs(config_path, lock_path)
 
     def test_shared_phase3_phase5_destination_requires_full_lock_agreement(self):
         files, _, lock = self.phase5_lock_bundle(selected_lock=False)
@@ -1040,6 +1043,14 @@ class ImageVerificationTests(unittest.TestCase):
 
         mutations = {
             'malformed report JSON': lambda f: f.update({'phase7-detector-results.json': '{bad'}),
+            'detector map is list': lambda f: (lambda report: (
+                report.__setitem__('detectors', []),
+                f.update({'phase7-detector-results.json': json.dumps(report)}))) (
+                    json.loads(f['phase7-detector-results.json'])),
+            'detector map is null': lambda f: (lambda report: (
+                report.__setitem__('detectors', None),
+                f.update({'phase7-detector-results.json': json.dumps(report)}))) (
+                    json.loads(f['phase7-detector-results.json'])),
             'nonobject JSONL row': lambda f: f.update({'phase5-attack-verdicts.jsonl': '[]\n'}),
             'duplicate verdict': lambda f: mutate_jsonl(
                 f, 'phase5-attack-verdicts.jsonl', lambda rows: rows.append(dict(rows[0]))),
@@ -1136,6 +1147,34 @@ class ImageVerificationTests(unittest.TestCase):
                     result, required, error_stream=io.StringIO())
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
+
+    def test_phase7_malformed_detector_map_archives_diagnostics_without_marker(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        for detector_map in ([], None):
+            with self.subTest(detector_map=detector_map), \
+                    tempfile.TemporaryDirectory() as directory:
+                files = self.phase7_bundle_files(required)
+                report = json.loads(files['phase7-detector-results.json'])
+                report['detectors'] = detector_map
+                files['phase7-detector-results.json'] = json.dumps(report)
+                files['phase7-eval.log'] = 'detector evaluation failed validation\n'
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, error_stream=io.StringIO())
+                self.assertTrue(any('invalid detector set' in error for error in errors))
+                self.assertEqual(result['status'], 1)
+
+                result['files']['status'] = result['status']
+                run_dir = Path(directory) / 'run'
+                vm.write_guest_artifacts(run_dir, result['files'],
+                                         required_artifacts=required, complete=False)
+                vm.write_guest_completion_marker(run_dir, result['files'], required)
+                self.assertEqual((run_dir / 'phase7-eval.log').read_text(),
+                                 'detector evaluation failed validation\n')
+                self.assertEqual(json.loads(
+                    (run_dir / 'phase7-detector-results.json').read_text())['detectors'],
+                    detector_map)
+                self.assertFalse((run_dir / 'COMPLETE.json').exists())
 
     def test_host_completion_requires_finalized_reference_telemetry_with_evidence(self):
         required = vm.required_guest_artifacts(phase6=True)

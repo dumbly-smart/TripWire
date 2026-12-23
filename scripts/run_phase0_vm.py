@@ -261,9 +261,10 @@ def read_model_lock_inputs(model_config_path, lock_path):
     if not isinstance(model_config, dict):
         raise ValueError(f'model config {model_config_path} is not an object')
     lock_path = Path(lock_path)
+    lock_exists = lock_path.exists()
     selected_lock = (json.loads(lock_path.read_text(encoding='utf-8'))
-                     if lock_path.exists() else None)
-    if selected_lock is not None and not isinstance(selected_lock, dict):
+                     if lock_exists else None)
+    if lock_exists and not isinstance(selected_lock, dict):
         raise ValueError(f'model lock {lock_path} is not an object')
     return model_config, selected_lock
 
@@ -505,6 +506,7 @@ def validate_phase7_evaluation_bundle(files):
     detector_task_ids = None
     detector_split_run_counts = None
     detector_config = None
+    detectors = {}
     if detector_report is not None:
         detector_config = detector_report.get('config')
         if not isinstance(detector_config, dict):
@@ -764,7 +766,7 @@ def validate_phase7_evaluation_bundle(files):
 
     if target_keys:
         target_values = {str(value): value for value in detector_config['target_false_positive_rates']}
-        for identity, block in (detector_report.get('detectors', {}) if detector_report else {}).items():
+        for identity, block in detectors.items():
             if identity not in detector_names or not isinstance(block, dict):
                 continue
             for target_key, target_summary in block.get('targets', {}).items() if isinstance(block.get('targets'), dict) else ():
