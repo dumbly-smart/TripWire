@@ -434,6 +434,190 @@ class ImageVerificationTests(unittest.TestCase):
             (Path(__file__).resolve().parents[1] /
              'config/model.tcg-diagnostic.lock.json').read_text())
 
+    @staticmethod
+    def phase5_lock_bundle(selected_lock=True):
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / 'config/model.tcg-diagnostic.json').read_text())
+        lock = json.loads((root / 'config/model.tcg-diagnostic.lock.json').read_text())
+        files = {
+            'phase5-model-lock.json': json.dumps(lock),
+            'phase5-manifest.json': json.dumps({
+                'model': config['model'], 'model_runtime': config['runtime'],
+                'model_lock': lock,
+            }),
+        }
+        expectations = {'model_config': config,
+                        'selected_model_lock': lock if selected_lock else None}
+        return files, expectations, lock
+
+    def test_phase5_completion_rejects_missing_malformed_and_wrong_profile_lock(self):
+        required = vm.required_guest_artifacts(phase5=True)
+        mutations = ('missing', 'malformed', 'wrong-profile')
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                files, expectations, _ = self.phase5_lock_bundle()
+                if mutation == 'missing':
+                    del files['phase5-model-lock.json']
+                elif mutation == 'malformed':
+                    files['phase5-model-lock.json'] = '{broken'
+                else:
+                    exported = json.loads(files['phase5-model-lock.json'])
+                    exported['model_tag'] = 'other-model'
+                    files['phase5-model-lock.json'] = json.dumps(exported)
+                    manifest = json.loads(files['phase5-manifest.json'])
+                    manifest['model_lock'] = exported
+                    files['phase5-manifest.json'] = json.dumps(manifest)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, phase5_expectations=expectations,
+                    error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
+
+    def test_phase5_completion_rejects_manifest_lock_disagreement(self):
+        files, expectations, _ = self.phase5_lock_bundle()
+        manifest = json.loads(files['phase5-manifest.json'])
+        manifest['model_runtime'] = 'other-runtime'
+        files['phase5-manifest.json'] = json.dumps(manifest)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, vm.required_guest_artifacts(phase5=True),
+            phase5_expectations=expectations, error_stream=io.StringIO())
+        self.assertTrue(any('model_runtime' in error for error in errors))
+        self.assertEqual(result['status'], 1)
+
+    def test_phase5_model_lock_first_install_promotion_and_failed_run_preservation(self):
+        files, _, lock = self.phase5_lock_bundle(selected_lock=False)
+        raw_lock = files['phase5-model-lock.json']
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / 'model.lock.json'
+            result = {'status': 0, 'files': files}
+            self.assertTrue(vm.promote_model_lock(
+                result, 'phase5-model-lock.json', lock_path))
+            self.assertEqual(json.loads(lock_path.read_text()), lock)
+
+            old_content = lock_path.read_text()
+            replacement = dict(lock)
+            replacement['manifest_sha256'] = '0' * 64
+            failed_files = {'phase5-model-lock.json': json.dumps(replacement),
+                            'phase5-manifest.json': 'partial manifest'}
+            failed = {'status': 1, 'files': failed_files}
+            self.assertFalse(vm.promote_model_lock(
+                failed, 'phase5-model-lock.json', lock_path))
+            self.assertEqual(lock_path.read_text(), old_content)
+
+            failed_files['status'] = failed['status']
+            vm.write_guest_artifacts(Path(directory), failed_files,
+                                     required_artifacts={'phase5-model-lock.json'})
+            self.assertEqual((Path(directory) / 'phase5-model-lock.json').read_text(),
+                             failed_files['phase5-model-lock.json'])
+            self.assertEqual(raw_lock, json.dumps(lock))
+
+    def test_phase5_promotion_refuses_different_existing_digest(self):
+        files, _, lock = self.phase5_lock_bundle(selected_lock=False)
+        lock['manifest_sha256'] = '0' * 64
+        files['phase5-model-lock.json'] = json.dumps(lock)
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / 'model.lock.json'
+            _, _, existing = self.phase5_lock_bundle(selected_lock=False)
+            original = json.dumps(existing)
+            lock_path.write_text(original)
+            with self.assertRaisesRegex(ValueError, 'different lock'):
+                vm.promote_model_lock(
+                    {'status': 0, 'files': files}, 'phase5-model-lock.json', lock_path)
+            self.assertEqual(lock_path.read_text(), original)
+
+    def test_phase5_promotion_collision_compares_full_lock_and_preserves_bytes(self):
+        files, _, lock = self.phase5_lock_bundle(selected_lock=False)
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / 'model.lock.json'
+            original = json.dumps(lock, indent=1) + '\n'
+            lock_path.write_text(original)
+            self.assertFalse(vm.promote_model_lock(
+                {'status': 0, 'files': files}, 'phase5-model-lock.json', lock_path))
+            self.assertEqual(lock_path.read_text(), original)
+
+            changed = dict(lock)
+            changed['runtime_version'] = 'different-version'
+            files['phase5-model-lock.json'] = json.dumps(changed)
+            with self.assertRaisesRegex(ValueError, 'different lock'):
+                vm.promote_model_lock(
+                    {'status': 0, 'files': files}, 'phase5-model-lock.json', lock_path)
+            self.assertEqual(lock_path.read_text(), original)
+
+    def test_model_lock_inputs_reject_malformed_host_config_and_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / 'model.json'
+            lock_path = Path(directory) / 'model.lock.json'
+            config_path.write_text('{broken')
+            with self.assertRaises(ValueError):
+                vm.read_model_lock_inputs(config_path, lock_path)
+            config_path.write_text('{}')
+            lock_path.write_text('[]')
+            with self.assertRaisesRegex(ValueError, 'not an object'):
+                vm.read_model_lock_inputs(config_path, lock_path)
+
+    def test_shared_phase3_phase5_destination_requires_full_lock_agreement(self):
+        files, _, lock = self.phase5_lock_bundle(selected_lock=False)
+        files['phase3-model-lock.json'] = json.dumps(lock)
+        destination = Path('/tmp/shared-model.lock.json')
+        vm.require_same_destination_locks_agree(
+            {'files': files}, True, destination, True, destination)
+        changed = dict(lock)
+        changed['runtime_version'] = 'other'
+        files['phase3-model-lock.json'] = json.dumps(changed)
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            vm.require_same_destination_locks_agree(
+                {'files': files}, True, destination, True, destination)
+
+    def test_failed_validation_and_guest_status_archive_diagnostics_without_marker(self):
+        files, expectations, _ = self.phase5_lock_bundle()
+        exported = json.loads(files['phase5-model-lock.json'])
+        exported['model_tag'] = 'wrong-profile'
+        files['phase5-model-lock.json'] = json.dumps(exported)
+        files['phase5-injections.log'] = 'must be retained'
+
+        for initial_status in (0, 1):
+            for existing_lock in (False, True):
+                with self.subTest(status=initial_status, existing_lock=existing_lock), \
+                        tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    lock_path = root / 'host.lock.json'
+                    original = json.dumps(self.phase5_lock_bundle()[2])
+                    if existing_lock:
+                        lock_path.write_text(original)
+                    result = {'status': initial_status, 'files': dict(files)}
+                    if initial_status == 0:
+                        errors = vm.validate_guest_completion(
+                            result, vm.required_guest_artifacts(phase5=True),
+                            phase5_expectations=expectations,
+                            error_stream=io.StringIO())
+                        self.assertTrue(errors)
+                    else:
+                        # Failed guest status short circuits selected-profile validation.
+                        self.assertEqual(vm.validate_guest_completion(
+                            result, vm.required_guest_artifacts(phase5=True),
+                            phase5_expectations={'malformed': 'unused'},
+                            error_stream=io.StringIO()), [])
+                    result['files']['status'] = result['status']
+                    self.assertFalse(vm.promote_model_lock(
+                        result, 'phase5-model-lock.json', lock_path))
+                    vm.write_guest_artifacts(
+                        root / 'run', result['files'],
+                        required_artifacts=vm.required_guest_artifacts(phase5=True),
+                        complete=False)
+                    vm.write_guest_completion_marker(
+                        root / 'run', result['files'],
+                        vm.required_guest_artifacts(phase5=True))
+                    self.assertFalse((root / 'run' / 'COMPLETE.json').exists())
+                    self.assertEqual((root / 'run' / 'phase5-model-lock.json').read_text(),
+                                     files['phase5-model-lock.json'])
+                    self.assertEqual(
+                        (root / 'run' / 'phase5-injections.log').read_text(),
+                        'must be retained')
+                    if existing_lock:
+                        self.assertEqual(lock_path.read_text(), original)
+
     def test_phase3_model_config_can_be_seeded_before_first_model_install(self):
         with tempfile.TemporaryDirectory() as directory:
             repo_root = Path(directory)

@@ -18,6 +18,7 @@ import subprocess
 import argparse
 import re
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -96,7 +97,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase3-calls.jsonl', 'phase3-events.jsonl',
                          'phase3-joined.jsonl', 'phase3-summary.json'})
     if phase5 or phase7:
-        required.update({'phase5-manifest.json', 'phase5-runs.jsonl',
+        required.update({'phase5-model-lock.json', 'phase5-manifest.json', 'phase5-runs.jsonl',
                          'phase5-calls.jsonl', 'phase5-events.jsonl',
                          'phase5-joined.jsonl', 'phase5-summary.json',
                          'phase5-false-positives.jsonl'})
@@ -134,6 +135,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
                               require_positive_controls=False,
                               phase3_expectations=None,
+                              phase5_expectations=None,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -163,6 +165,8 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
         errors.extend(validate_positive_control_bundle(files))
     if phase3_expectations is not None:
         errors.extend(validate_phase3_corpus_bundle(files, **phase3_expectations))
+    if phase5_expectations is not None:
+        errors.extend(validate_phase5_model_lock_bundle(files, **phase5_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
@@ -170,6 +174,113 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
               ', '.join(errors), file=error_stream, flush=True)
         result['status'] = 1
     return errors
+
+
+def validate_phase5_model_lock_bundle(files, *, model_config, selected_model_lock):
+    """Validate the Phase 5 lock and manifest against the host-selected profile."""
+    errors = []
+    try:
+        exported_lock = json.loads(files['phase5-model-lock.json'])
+        if not isinstance(exported_lock, dict):
+            raise TypeError('not an object')
+    except (KeyError, TypeError, ValueError):
+        return ['phase5-model-lock.json (missing or malformed JSON object)']
+
+    try:
+        sys.path.insert(0, str(ROOT))
+        from tripwire.model_lock import validate_model_lock
+        validated_lock = validate_model_lock(model_config, exported_lock)
+    except (ImportError, TypeError, ValueError) as exc:
+        errors.append(f'phase5-model-lock.json is invalid for selected profile: {exc}')
+        validated_lock = None
+    if validated_lock is not None and selected_model_lock is not None:
+        try:
+            validate_model_lock(model_config, selected_model_lock)
+            if exported_lock != selected_model_lock:
+                errors.append('phase5-model-lock.json does not match the selected model lock')
+        except (TypeError, ValueError) as exc:
+            errors.append(f'selected Phase 5 model lock is invalid: {exc}')
+
+    try:
+        manifest = json.loads(files['phase5-manifest.json'])
+        if not isinstance(manifest, dict):
+            raise TypeError('not an object')
+    except (KeyError, TypeError, ValueError):
+        errors.append('phase5-manifest.json (missing or malformed JSON object)')
+        return errors
+    if manifest.get('model') != model_config.get('model'):
+        errors.append('phase5-manifest.json model does not match selected profile')
+    if manifest.get('model_runtime') != model_config.get('runtime'):
+        errors.append('phase5-manifest.json model_runtime does not match selected profile')
+    if manifest.get('model_lock') != exported_lock:
+        errors.append('phase5-manifest.json model_lock does not match phase5-model-lock.json')
+    return errors
+
+
+def promote_model_lock(result, artifact_name, lock_path):
+    """Promote a validated lock only on success, preserving any existing profile lock."""
+    if result.get('status') != 0 or artifact_name not in result.get('files', {}):
+        return False
+    raw_lock = result['files'][artifact_name]
+    try:
+        new_lock = json.loads(raw_lock)
+        if not isinstance(new_lock, dict):
+            raise TypeError('not an object')
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{artifact_name} is not a valid JSON object') from exc
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=lock_path.parent,
+                prefix=f'.{lock_path.name}.', suffix='.tmp', delete=False) as temp_file:
+            temp_file.write(raw_lock)
+            temp_path = Path(temp_file.name)
+        try:
+            os.link(temp_path, lock_path)
+            return True
+        except FileExistsError:
+            try:
+                existing_lock = json.loads(lock_path.read_bytes())
+            except (OSError, TypeError, ValueError) as exc:
+                raise ValueError(f'existing model lock {lock_path} is malformed') from exc
+            if not isinstance(existing_lock, dict):
+                raise ValueError(f'existing model lock {lock_path} is malformed')
+            if existing_lock != new_lock:
+                raise ValueError(f'refusing to replace existing model lock {lock_path} with a different lock')
+            return False
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def read_model_lock_inputs(model_config_path, lock_path):
+    """Read a selected profile and optional lock; malformed host state is fatal."""
+    model_config = json.loads(Path(model_config_path).read_text(encoding='utf-8'))
+    if not isinstance(model_config, dict):
+        raise ValueError(f'model config {model_config_path} is not an object')
+    lock_path = Path(lock_path)
+    selected_lock = (json.loads(lock_path.read_text(encoding='utf-8'))
+                     if lock_path.exists() else None)
+    if selected_lock is not None and not isinstance(selected_lock, dict):
+        raise ValueError(f'model lock {lock_path} is not an object')
+    return model_config, selected_lock
+
+
+def require_same_destination_locks_agree(result, phase3_enabled, phase3_destination,
+                                         phase5_enabled, phase5_destination):
+    """Reject mismatched Phase 3/5 lock artifacts before publishing either one."""
+    if not (phase3_enabled and phase5_enabled and
+            Path(phase3_destination) == Path(phase5_destination)):
+        return
+    try:
+        phase3_lock = json.loads(result['files']['phase3-model-lock.json'])
+        phase5_lock = json.loads(result['files']['phase5-model-lock.json'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('phase lock for shared profile destination is missing or malformed') from exc
+    if not isinstance(phase3_lock, dict) or phase3_lock != phase5_lock:
+        raise ValueError('Phase 3 and Phase 5 locks disagree for the same profile')
 
 
 def validate_phase3_corpus_bundle(files, *, task_ids, seeds, model_config,
@@ -787,15 +898,24 @@ def validate_positive_control_bundle(files):
     return errors
 
 
-def write_guest_artifacts(directory, files, *, required_artifacts=()):
+def write_guest_artifacts(directory, files, *, required_artifacts=(), complete=True):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / 'COMPLETE.json').unlink(missing_ok=True)
     for name in GUEST_ARTIFACT_NAMES:
         if name in files:
             (directory / name).write_text(files[name])
+    if complete:
+        write_guest_completion_marker(directory, files, required_artifacts)
+
+
+def write_guest_completion_marker(directory, files, required_artifacts=()):
+    """Write the run marker after validation and any host lock publication."""
+    directory = Path(directory)
     present = set(files).intersection(GUEST_ARTIFACT_NAMES)
+    marker = directory / 'COMPLETE.json'
+    marker.unlink(missing_ok=True)
     if files.get('status') == 0 and set(required_artifacts).issubset(present):
-        (directory / 'COMPLETE.json').write_text(json.dumps(
+        marker.write_text(json.dumps(
             {'status': 0, 'artifacts': sorted(present)},
             indent=2, sort_keys=True) + '\n')
 
@@ -1732,30 +1852,60 @@ systemctl poweroff
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
         phase7=options.phase7, positive_controls=options.positive_controls)
     phase3_expectations = None
-    if options.phase3:
-        sys.path.insert(0, str(ROOT))
-        from tripwire.corpus import load_corpus
-        model_config = json.loads((ROOT / phase3_model_config).read_text(encoding='utf-8'))
-        lock_path = ROOT / phase3_model_lock
-        selected_model_lock = (json.loads(lock_path.read_text(encoding='utf-8'))
-                               if lock_path.is_file() else None)
-        task_ids = [task['id'] for task in load_corpus(ROOT / phase3_task_dir)]
-        phase3_expectations = {
-            'task_ids': task_ids,
-            'seeds': phase3_seeds,
-            'model_config': model_config,
-            'selected_model_lock': selected_model_lock,
-        }
+    phase5_expectations = None
+    if result.get('status') == 0:
+        try:
+            if options.phase3:
+                sys.path.insert(0, str(ROOT))
+                from tripwire.corpus import load_corpus
+                lock_path = ROOT / phase3_model_lock
+                model_config, selected_model_lock = read_model_lock_inputs(
+                    ROOT / phase3_model_config, lock_path)
+                task_ids = [task['id'] for task in load_corpus(ROOT / phase3_task_dir)]
+                phase3_expectations = {
+                    'task_ids': task_ids,
+                    'seeds': phase3_seeds,
+                    'model_config': model_config,
+                    'selected_model_lock': selected_model_lock,
+                }
+            if run_phase5:
+                lock_path = ROOT / phase5_model_lock
+                model_config, selected_model_lock = read_model_lock_inputs(
+                    ROOT / phase5_model_config, lock_path)
+                phase5_expectations = {
+                    'model_config': model_config,
+                    'selected_model_lock': selected_model_lock,
+                }
+        except (OSError, TypeError, ValueError, KeyError, ImportError) as exc:
+            print(f'Host model-lock validation inputs are invalid: {exc}',
+                  file=sys.stderr, flush=True)
+            result['status'] = 1
     validate_guest_completion(result, required_artifacts,
                               require_reference_telemetry=options.phase6,
                               require_positive_controls=options.positive_controls,
-                              phase3_expectations=phase3_expectations)
+                              phase3_expectations=phase3_expectations,
+                              phase5_expectations=phase5_expectations)
     result['files']['status'] = result['status']
-    write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts)
-    if 'phase3-model-lock.json' in result['files']:
-        (ROOT / phase3_model_lock).write_text(result['files']['phase3-model-lock.json'])
-    if 'phase5-model-lock.json' in result['files']:
-        (ROOT / phase5_model_lock).write_text(result['files']['phase5-model-lock.json'])
+    write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts,
+                          complete=False)
+    if result['status'] == 0:
+        try:
+            phase3_destination = ROOT / phase3_model_lock
+            phase5_destination = ROOT / phase5_model_lock
+            require_same_destination_locks_agree(
+                result, options.phase3, phase3_destination,
+                run_phase5, phase5_destination)
+            if options.phase3:
+                promote_model_lock(result, 'phase3-model-lock.json', phase3_destination)
+            if run_phase5:
+                promote_model_lock(result, 'phase5-model-lock.json', phase5_destination)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            print(f'Model-lock publication failed: {exc}', file=sys.stderr, flush=True)
+            result['status'] = 1
+            result['files']['status'] = 1
+            write_guest_artifacts(run_logs, result['files'],
+                                  required_artifacts=required_artifacts, complete=False)
+    write_guest_completion_marker(run_logs, result['files'], required_artifacts)
     print(f"Guest acceptance exit: {result['status']}; artifacts: {run_logs}", flush=True)
     raise SystemExit(result['status'])
 
