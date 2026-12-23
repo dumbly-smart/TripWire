@@ -683,12 +683,34 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertFalse(vm.phase5_enabled(phase5=False, phase7=False))
 
     def test_guest_result_collector_skips_inactive_phase_files_before_reading(self):
-        script = vm.guest_result_collection_guard()
+        with tempfile.TemporaryDirectory() as directory:
+            active_path = Path(directory) / 'active.jsonl'
+            active_path.write_text('active contents\n')
+            inactive_path = Path(directory) / 'must-not-read.jsonl'
+            inactive_path.write_text('inactive contents\n')
 
-        self.assertIn("phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls'}", script)
-        self.assertIn('if phase in phase_artifacts and phase not in active_phases:', script)
-        self.assertLess(script.index('if phase in phase_artifacts'),
-                        script.index("pathlib.Path(path).read_text()"))
+            class GuardedPathlib:
+                @staticmethod
+                def Path(value):
+                    if value == str(inactive_path):
+                        raise AssertionError('inactive phase path was accessed')
+                    return Path(value)
+
+            script = vm.guest_result_collection_guard().replace(
+                'ACTIVE_PHASES_JSON', json.dumps(['phase5']))
+            namespace = {
+                'json': json,
+                'pathlib': GuardedPathlib,
+                'ARTIFACT_PATHS': {
+                    'phase5-runs.jsonl': str(active_path),
+                    'phase3-runs.jsonl': str(inactive_path),
+                },
+                'files': {},
+            }
+            exec(script, namespace)
+
+            self.assertEqual(namespace['files'], {
+                'phase5-runs.jsonl': 'active contents\n'})
 
     def test_phase3_runner_streams_flushed_run_summaries_to_serial(self):
         script = (Path(__file__).resolve().parents[1] /

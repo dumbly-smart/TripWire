@@ -1075,7 +1075,7 @@ def guest_result_collection_guard():
     return (
         "active_phases = set(json.loads('ACTIVE_PHASES_JSON'))\n"
         "phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls'}\n"
-        "for name, path in ARTIFACT_PATHS:\n"
+        "for name, path in ARTIFACT_PATHS.items():\n"
         "    phase = name.partition('-')[0]\n"
         "    if phase in phase_artifacts and phase not in active_phases:\n"
         "        continue\n"
