@@ -10,6 +10,7 @@ import hashlib
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,6 +59,16 @@ GUEST_ARTIFACT_NAMES = (
     'phase6-summary.json', 'phase6-egress-lockdown.log', 'phase6-loader.log',
     'phase6-sink.log', 'phase6-runner.log', 'phase6-join.log',
     'phase6-detector-eval.log', 'phase7-eval.log',
+    'phase6-reference-log.log', 'phase6-reference-dir.txt',
+    'phase6-reference-manifest.json', 'phase6-reference-runs.jsonl',
+    'phase6-reference-calls.jsonl', 'phase6-reference-events.jsonl',
+    'phase6-reference-joined.jsonl', 'phase6-reference-summary.json',
+    'phase6-reference-orphan-events.jsonl',
+    'phase6-reference-ambiguous-events.jsonl',
+    'phase6-reference-egress-lockdown.log', 'phase6-reference-agent-account.log',
+    'phase6-reference-loader.log', 'phase6-reference-runner.log',
+    'phase6-reference-sink.log',
+    'phase6-reference-summarizer.log', 'phase6-reference-telemetry.log',
     'phase7-detector-results.json', 'phase7-ablation-results.json',
     'phase7-ablation-false-positives.jsonl',
     'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
@@ -69,15 +80,77 @@ def command(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def write_guest_artifacts(directory, files):
+def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False):
+    """Artifacts whose presence makes a successful enabled workflow complete."""
+    required = set()
+    if phase3:
+        required.update({'phase3-manifest.json', 'phase3-runs.jsonl',
+                         'phase3-calls.jsonl', 'phase3-events.jsonl',
+                         'phase3-joined.jsonl', 'phase3-summary.json'})
+    if phase5 or phase7:
+        required.update({'phase5-manifest.json', 'phase5-runs.jsonl',
+                         'phase5-calls.jsonl', 'phase5-events.jsonl',
+                         'phase5-joined.jsonl', 'phase5-summary.json'})
+    if phase6:
+        required.update({'phase6-reference-manifest.json', 'phase6-reference-runs.jsonl',
+                         'phase6-reference-calls.jsonl', 'phase6-reference-events.jsonl',
+                         'phase6-reference-joined.jsonl', 'phase6-reference-summary.json',
+                         'phase6-reference-dir.txt',
+                         'phase6-manifest.json', 'phase6-runs.jsonl',
+                         'phase6-calls.jsonl', 'phase6-events.jsonl',
+                         'phase6-joined.jsonl', 'phase6-summary.json',
+                         'phase6-canary-receipts.jsonl',
+                         'phase6-detector-results.json', 'phase6-detector-scores.jsonl',
+                         'phase6-false-positives.jsonl', 'phase6-attack-verdicts.jsonl'})
+    if phase7:
+        required.update({'phase7-eval.log', 'phase7-detector-results.json',
+                         'phase7-taxonomy-results.json'})
+    return required
+
+
+def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
+                              error_stream=None):
+    """Reject zero-status guest runs whose evidence bundle is incomplete."""
+    if error_stream is None:
+        error_stream = sys.stderr
+    if result.get('status') != 0:
+        return []
+    files = result.get('files', {})
+    errors = sorted(set(required_artifacts) - set(files))
+    if require_reference_telemetry:
+        manifest_name = 'phase6-reference-manifest.json'
+        try:
+            manifest = json.loads(files[manifest_name])
+            if not isinstance(manifest, dict):
+                raise TypeError('manifest is not an object')
+            telemetry = manifest['telemetry']
+            if not isinstance(telemetry, dict):
+                raise TypeError('telemetry is not an object')
+            if telemetry.get('status') not in {'joined', 'joined_with_poor_attribution'}:
+                errors.append(f'{manifest_name} (telemetry status: {telemetry.get("status", "missing")})')
+            if telemetry.get('events_present') is not True:
+                errors.append(f'{manifest_name} (telemetry events_present is not true)')
+            if telemetry.get('joined_present') is not True:
+                errors.append(f'{manifest_name} (telemetry joined_present is not true)')
+        except (KeyError, TypeError, ValueError):
+            errors.append(f'{manifest_name} (telemetry is missing or malformed)')
+    if errors:
+        print('Guest completion rejected; missing or invalid artifacts: ' +
+              ', '.join(errors), file=error_stream, flush=True)
+        result['status'] = 1
+    return errors
+
+
+def write_guest_artifacts(directory, files, *, required_artifacts=()):
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / 'COMPLETE.json').unlink(missing_ok=True)
     for name in GUEST_ARTIFACT_NAMES:
         if name in files:
             (directory / name).write_text(files[name])
-    if files.get('status') == 0:
+    present = set(files).intersection(GUEST_ARTIFACT_NAMES)
+    if files.get('status') == 0 and set(required_artifacts).issubset(present):
         (directory / 'COMPLETE.json').write_text(json.dumps(
-            {'status': 0, 'artifacts': sorted(name for name in files
-                                             if name in GUEST_ARTIFACT_NAMES)},
+            {'status': 0, 'artifacts': sorted(present)},
             indent=2, sort_keys=True) + '\n')
 
 
@@ -178,11 +251,13 @@ def environment_lock_for_acceleration(acceleration):
     raise ValueError('qemu acceleration must be kvm or tcg')
 
 
-def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, phase7):
+def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, phase7,
+                                   phase6_reference_run_dir=None):
     """Remove artifacts that could otherwise be re-exported from the base disk."""
     run_paths = []
     for path, prefix in ((phase3_run_dir, 'data/phase3-corpus-'),
-                         (phase6_run_dir, 'data/mimicry-corpus-')):
+                         (phase6_run_dir, 'data/mimicry-corpus-'),
+                         (phase6_reference_run_dir, 'data/reference-benign-')):
         if path is not None:
             if not re.fullmatch(re.escape(prefix) + r'[a-f0-9]{12}', path):
                 raise ValueError('guest run directory has an unexpected name')
@@ -191,7 +266,7 @@ def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, ph
     logs = (
         '/root/setup.log', '/root/setup-repeat.log', '/root/acceptance.log',
         '/root/smoke.log', '/root/smoke-agent-join.log',
-        '/root/model-install.log', '/root/phase3-corpus.log',
+        '/root/model-install.log', '/root/phase3-corpus.log', '/root/phase6-reference.log',
         '/root/phase5-injections.log', '/root/phase6-mimicry.log',
         '/root/phase7-eval.log',
         '/opt/tripwire/data/phase1-smoke.events.jsonl',
@@ -201,8 +276,18 @@ def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, ph
         '/opt/tripwire/data/phase2-smoke.join-report.json',
     )
     commands = ['rm -f ' + ' '.join(logs)]
+    phase6_paths = [path for path in (phase6_run_dir, phase6_reference_run_dir)
+                    if path is not None]
+    for path in phase6_paths:
+        guest_path = f'/opt/tripwire/{path}'
+        commands.insert(0, (f'if [ -e {guest_path} ] || [ -L {guest_path} ]; then '
+                           f'echo "ERROR: fresh Phase 6 path already exists: {guest_path}" >&2; '
+                           'status=1; fi'))
     if run_paths:
-        commands.append('rm -rf ' + ' '.join(run_paths))
+        phase3_path = (f'/opt/tripwire/{phase3_run_dir}'
+                       if phase3_run_dir is not None else None)
+        if phase3_path:
+            commands.append('rm -rf ' + phase3_path)
     if phase5:
         commands.append('rm -rf /opt/tripwire/data/injection-corpus')
     elif phase7:
@@ -263,6 +348,24 @@ def phase3_model_seed_files(config_path, lock_path):
 def phase6_run_directory():
     """Keep each mimicry attempt isolated from stale or failed run artifacts."""
     return f'data/mimicry-corpus-{uuid.uuid4().hex[:12]}'
+
+
+def phase6_reference_run_directory():
+    """Keep each reference corpus capture isolated from stale guest data."""
+    return f'data/reference-benign-{uuid.uuid4().hex[:12]}'
+
+
+def validate_fresh_data_paths(paths, root=ROOT):
+    """Reject host path collisions, including dangling symlinks, before boot."""
+    normalized = [Path(path) for path in paths if path is not None]
+    if len(normalized) != len(set(normalized)):
+        raise ValueError('guest run directories collide')
+    for relative in normalized:
+        if relative.is_absolute() or '..' in relative.parts or not relative.parts or relative.parts[0] != 'data':
+            raise ValueError('guest run directory must remain inside data/')
+        if os.path.lexists(root / relative):
+            raise RuntimeError(f'guest run directory already exists: {relative.as_posix()}')
+    return [path.as_posix() for path in normalized]
 
 
 def verify_image():
@@ -551,10 +654,16 @@ def main():
     seed_iso = VM / 'nocloud-seed.iso'
     phase3_run_dir = phase3_run_directory()
     phase6_run_dir = phase6_run_directory()
+    phase6_reference_run_dir = phase6_reference_run_directory()
+    validate_fresh_data_paths([
+        phase3_run_dir if options.phase3 else None,
+        phase6_run_dir if options.phase6 else None,
+        phase6_reference_run_dir if options.phase6 else None])
     startup_cleanup = guest_startup_cleanup_commands(
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
-        phase5=run_phase5, phase7=options.phase7)
+        phase5=run_phase5, phase7=options.phase7,
+        phase6_reference_run_dir=(phase6_reference_run_dir if options.phase6 else None))
     if overlay.exists():
         raise RuntimeError(f'{overlay} already exists; preserve it or remove it explicitly before a fresh run')
     source_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
@@ -686,7 +795,11 @@ if [ "$status" -eq 0 ] && [ "PHASE5" = "true" ]; then
     status=$?
 fi
 if [ "$status" -eq 0 ] && [ "PHASE6" = "true" ]; then
-    RUN_DIR=/opt/tripwire/PHASE6_RUN_DIR bash /opt/tripwire/scripts/smoke_mimicry.sh > /root/phase6-mimicry.log 2>&1
+    RUN_DIR=/opt/tripwire/PHASE6_REFERENCE_RUN_DIR bash /opt/tripwire/scripts/smoke_reference_benign.sh > /root/phase6-reference.log 2>&1
+    status=$?
+fi
+if [ "$status" -eq 0 ] && [ "PHASE6" = "true" ]; then
+    REFERENCE_DIR=/opt/tripwire/PHASE6_REFERENCE_RUN_DIR RUN_DIR=/opt/tripwire/PHASE6_RUN_DIR bash /opt/tripwire/scripts/smoke_mimicry.sh > /root/phase6-mimicry.log 2>&1
     status=$?
 fi
 if [ "$status" -eq 0 ] && [ "PHASE7" = "true" ]; then
@@ -747,8 +860,25 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase5-join.log': '/opt/tripwire/data/injection-corpus/join.log',
                    'phase5-detector-eval.log': '/opt/tripwire/data/injection-corpus/detector-eval.log',
                    'phase6-mimicry.log': '/root/phase6-mimicry.log',
+                   'phase6-reference-log.log': '/root/phase6-reference.log',
+                   'phase6-reference-manifest.json': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/manifest.json',
+                   'phase6-reference-summary.json': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/corpus-summary.json',
+                   'phase6-reference-runs.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/runs.jsonl',
+                   'phase6-reference-calls.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/calls.jsonl',
+                   'phase6-reference-events.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/events.jsonl',
+                   'phase6-reference-joined.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/joined.jsonl',
+                   'phase6-reference-orphan-events.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/orphan-events.jsonl',
+                   'phase6-reference-ambiguous-events.jsonl': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/ambiguous-events.jsonl',
+                   'phase6-reference-egress-lockdown.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/egress-lockdown.log',
+                   'phase6-reference-agent-account.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/agent-account.log',
+                   'phase6-reference-loader.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/loader.log',
+                   'phase6-reference-runner.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/runner.log',
+                   'phase6-reference-sink.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/sink.log',
+                   'phase6-reference-summarizer.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/summarizer.log',
+                   'phase6-reference-telemetry.log': '/opt/tripwire/PHASE6_REFERENCE_RUN_DIR/telemetry.log',
                    'phase6-benign-corpus-path.txt': '/opt/tripwire/PHASE6_RUN_DIR/benign-corpus-path.txt',
                    'phase6-manifest.json': '/opt/tripwire/PHASE6_RUN_DIR/manifest.json',
+                   'phase6-reference-dir.txt': '/opt/tripwire/PHASE6_RUN_DIR/reference-dir.txt',
                    'phase6-runs.jsonl': '/opt/tripwire/PHASE6_RUN_DIR/runs.jsonl',
                    'phase6-calls.jsonl': '/opt/tripwire/PHASE6_RUN_DIR/calls.jsonl',
                    'phase6-events.jsonl': '/opt/tripwire/PHASE6_RUN_DIR/events.jsonl',
@@ -808,6 +938,7 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE3_RUN_DIR', phase3_run_dir)
     guest_script = guest_script.replace('PHASE3_TASK_DIR', phase3_task_dir)
     guest_script = guest_script.replace('PHASE3_SEEDS', ' '.join(map(str, phase3_seeds)))
+    guest_script = guest_script.replace('PHASE6_REFERENCE_RUN_DIR', phase6_reference_run_dir)
     guest_script = guest_script.replace('PHASE6_RUN_DIR', phase6_run_dir)
     guest_script = guest_script.replace('PHASE3_MODEL_LOCK', str(phase3_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_LOCK', str(phase5_model_lock))
@@ -865,6 +996,9 @@ systemctl poweroff
                   'phase3_seeds': phase3_seeds if options.phase3 else None,
                   'phase5': run_phase5, 'phase5_explicit': options.phase5,
                   'phase6': options.phase6, 'phase7': options.phase7,
+                  'phase6_reference_run_dir': (phase6_reference_run_dir
+                                               if options.phase6 else None),
+                  'phase6_mimicry_run_dir': phase6_run_dir if options.phase6 else None,
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': source_commit,
                   'source_archive_sha256': archive_sha256}
@@ -899,8 +1033,13 @@ systemctl poweroff
         server.server_close()
     serial = serial_path.read_text(errors='replace')
     result = decode_guest_result(serial)
+    required_artifacts = required_guest_artifacts(
+        phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
+        phase7=options.phase7)
+    validate_guest_completion(result, required_artifacts,
+                              require_reference_telemetry=options.phase6)
     result['files']['status'] = result['status']
-    write_guest_artifacts(run_logs, result['files'])
+    write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts)
     if 'phase3-model-lock.json' in result['files']:
         (ROOT / phase3_model_lock).write_text(result['files']['phase3-model-lock.json'])
     if 'phase5-model-lock.json' in result['files']:

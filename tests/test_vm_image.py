@@ -2,6 +2,7 @@
 import hashlib
 import base64
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -290,6 +291,10 @@ class ImageVerificationTests(unittest.TestCase):
 
         self.assertIn('/root/phase3-corpus.log', commands)
         self.assertIn('rm -rf /opt/tripwire/data/phase3-corpus-012345abcdef', commands)
+        self.assertIn('if [ -e /opt/tripwire/data/mimicry-corpus-fedcba987654 ] || [ -L /opt/tripwire/data/mimicry-corpus-fedcba987654 ]', commands)
+        self.assertIn('status=1; fi', commands)
+        self.assertNotIn('exit 1', commands)
+        self.assertNotIn('rm -rf /opt/tripwire/data/mimicry-corpus-fedcba987654', commands)
         self.assertIn('/opt/tripwire/data/injection-corpus/detector-eval', commands)
         self.assertNotIn('rm -rf /opt/tripwire/data/injection-corpus\n', commands)
         self.assertNotIn('rm -rf /opt/tripwire/data/phase3-corpus\n', commands)
@@ -380,6 +385,110 @@ class ImageVerificationTests(unittest.TestCase):
 
         self.assertNotEqual(first, second)
         self.assertRegex(first, r'^data/mimicry-corpus-[0-9a-f]{12}$')
+
+    def test_phase6_reference_and_mimicry_paths_are_unique_and_phase_isolated(self):
+        reference = vm.phase6_reference_run_directory()
+        mimicry = vm.phase6_run_directory()
+        self.assertRegex(reference, r'^data/reference-benign-[0-9a-f]{12}$')
+        self.assertRegex(mimicry, r'^data/mimicry-corpus-[0-9a-f]{12}$')
+        self.assertNotEqual(reference, mimicry)
+        self.assertEqual(vm.validate_fresh_data_paths([reference, mimicry], Path('/tmp/empty-root')),
+                         [reference, mimicry])
+        self.assertEqual(vm.required_guest_artifacts(), set())
+
+    def test_fresh_path_validation_rejects_existing_and_dangling_symlink_collisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'data').mkdir()
+            (root / 'data' / 'reference-benign-123456abcdef').symlink_to('missing-target')
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                vm.validate_fresh_data_paths(
+                    ['data/reference-benign-123456abcdef'], root)
+            with self.assertRaisesRegex(ValueError, 'collide'):
+                vm.validate_fresh_data_paths([
+                    'data/mimicry-corpus-123456abcdef',
+                    'data/mimicry-corpus-123456abcdef'], root)
+
+    def test_phase6_guest_invokes_reference_capture_before_mimicry_with_reference_dir(self):
+        source = (Path(__file__).resolve().parents[1] / 'scripts/run_phase0_vm.py').read_text()
+        capture = 'bash /opt/tripwire/scripts/smoke_reference_benign.sh'
+        mimicry = 'REFERENCE_DIR=/opt/tripwire/PHASE6_REFERENCE_RUN_DIR RUN_DIR=/opt/tripwire/PHASE6_RUN_DIR bash /opt/tripwire/scripts/smoke_mimicry.sh'
+        self.assertLess(source.index(capture), source.index(mimicry))
+        self.assertIn('if [ "$status" -eq 0 ] && [ "PHASE6" = "true" ]; then\n    REFERENCE_DIR=', source)
+
+    def test_phase6_reference_artifact_allowlist_covers_core_and_diagnostics(self):
+        expected = {
+            'phase6-reference-manifest.json', 'phase6-reference-runs.jsonl',
+            'phase6-reference-calls.jsonl', 'phase6-reference-events.jsonl',
+            'phase6-reference-joined.jsonl', 'phase6-reference-summary.json',
+            'phase6-reference-orphan-events.jsonl',
+            'phase6-reference-ambiguous-events.jsonl',
+            'phase6-reference-egress-lockdown.log', 'phase6-reference-agent-account.log',
+            'phase6-reference-loader.log', 'phase6-reference-runner.log',
+            'phase6-reference-sink.log', 'phase6-reference-summarizer.log',
+            'phase6-reference-telemetry.log',
+            'phase6-reference-dir.txt',
+        }
+        self.assertTrue(expected.issubset(set(vm.GUEST_ARTIFACT_NAMES)))
+        script = vm.guest_result_collection_guard()
+        self.assertIn("phase = name.partition('-')[0]", script)
+
+    def test_complete_marker_requires_artifacts_for_enabled_phase_paths(self):
+        required = vm.required_guest_artifacts(phase6=True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partial = {name: 'ok\n' for name in required if name != 'phase6-calls.jsonl'}
+            partial['status'] = 0
+            vm.write_guest_artifacts(root, partial, required_artifacts=required)
+            self.assertFalse((root / 'COMPLETE.json').exists())
+            partial['phase6-calls.jsonl'] = 'ok\n'
+            vm.write_guest_artifacts(root, partial, required_artifacts=required)
+            marker = json.loads((root / 'COMPLETE.json').read_text())
+            self.assertTrue(required.issubset(set(marker['artifacts'])))
+
+    def test_host_completion_changes_zero_status_when_required_artifact_is_missing(self):
+        result = {'status': 0, 'files': {'phase6-runs.jsonl': '{}\n'}}
+        errors = io.StringIO()
+
+        missing = vm.validate_guest_completion(
+            result, {'phase6-runs.jsonl', 'phase6-calls.jsonl'}, error_stream=errors)
+
+        self.assertEqual(missing, ['phase6-calls.jsonl'])
+        self.assertEqual(result['status'], 1)
+        self.assertIn('phase6-calls.jsonl', errors.getvalue())
+
+    def test_host_completion_requires_finalized_reference_telemetry_with_evidence(self):
+        required = vm.required_guest_artifacts(phase6=True)
+        files = {name: '{}\n' for name in required}
+        files['phase6-reference-manifest.json'] = json.dumps({'telemetry': {
+            'status': 'no_events', 'events_present': False, 'joined_present': True}})
+        result = {'status': 0, 'files': files}
+        errors = io.StringIO()
+
+        invalid = vm.validate_guest_completion(
+            result, required, require_reference_telemetry=True, error_stream=errors)
+
+        self.assertEqual(result['status'], 1)
+        self.assertTrue(any('telemetry status: no_events' in item for item in invalid))
+        self.assertTrue(any('events_present is not true' in item for item in invalid))
+
+    def test_host_completion_rejects_malformed_reference_telemetry_shapes(self):
+        required = vm.required_guest_artifacts(phase6=True)
+        for manifest in (
+                {'telemetry': None}, {'telemetry': []}, {'telemetry': 'joined'},
+                [], None):
+            with self.subTest(manifest=manifest):
+                files = {name: '{}\n' for name in required}
+                files['phase6-reference-manifest.json'] = json.dumps(manifest)
+                result = {'status': 0, 'files': files}
+
+                errors = vm.validate_guest_completion(
+                    result, required, require_reference_telemetry=True,
+                    error_stream=io.StringIO())
+
+                self.assertEqual(result['status'], 1)
+                self.assertTrue(any('telemetry is missing or malformed' in item
+                                    for item in errors))
 
     def test_persists_phase3_diagnostics_and_run_artifacts(self):
         artifacts = {
