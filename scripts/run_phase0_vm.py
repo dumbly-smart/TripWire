@@ -92,7 +92,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
-        required.update({'phase3-manifest.json', 'phase3-runs.jsonl',
+        required.update({'phase3-model-lock.json', 'phase3-manifest.json', 'phase3-runs.jsonl',
                          'phase3-calls.jsonl', 'phase3-events.jsonl',
                          'phase3-joined.jsonl', 'phase3-summary.json'})
     if phase5 or phase7:
@@ -133,6 +133,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
 
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
                               require_positive_controls=False,
+                              phase3_expectations=None,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -160,12 +161,146 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
             errors.append(f'{manifest_name} (telemetry is missing or malformed)')
     if require_positive_controls:
         errors.extend(validate_positive_control_bundle(files))
+    if phase3_expectations is not None:
+        errors.extend(validate_phase3_corpus_bundle(files, **phase3_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
         print('Guest completion rejected; missing or invalid artifacts: ' +
               ', '.join(errors), file=error_stream, flush=True)
         result['status'] = 1
+    return errors
+
+
+def validate_phase3_corpus_bundle(files, *, task_ids, seeds, model_config,
+                                  selected_model_lock):
+    """Validate exported benign-corpus rows against the host-selected inputs."""
+    errors = []
+
+    def json_object(name):
+        try:
+            value = json.loads(files[name])
+            if not isinstance(value, dict):
+                raise TypeError('not an object')
+            return value
+        except (KeyError, TypeError, ValueError):
+            errors.append(f'{name} (missing or malformed JSON object)')
+            return None
+
+    def jsonl_objects(name):
+        rows = []
+        try:
+            for line_number, line in enumerate(files[name].splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    errors.append(f'{name}:{line_number} (invalid JSON)')
+                    continue
+                if not isinstance(row, dict):
+                    errors.append(f'{name}:{line_number} (row is not an object)')
+                    continue
+                rows.append(row)
+        except (KeyError, TypeError):
+            errors.append(f'{name} (missing or malformed JSONL)')
+        return rows
+
+    manifest = json_object('phase3-manifest.json')
+    summary = json_object('phase3-summary.json')
+    runs = jsonl_objects('phase3-runs.jsonl')
+    calls = jsonl_objects('phase3-calls.jsonl')
+    task_ids = list(task_ids)
+    seeds = list(seeds)
+    expected_pairs = {(task_id, seed) for task_id in task_ids for seed in seeds}
+    expected_run_ids = {f'{task_id}-seed-{seed}' for task_id, seed in expected_pairs}
+    expected_count = len(expected_pairs)
+
+    if len(task_ids) != len(set(task_ids)):
+        errors.append('selected Phase 3 tasks contain duplicate task IDs')
+    if manifest is not None:
+        expected_counts = {
+            'task_count': len(task_ids), 'seed_count': len(seeds),
+            'run_count': expected_count,
+        }
+        for key, expected in expected_counts.items():
+            if type(manifest.get(key)) is not int or manifest.get(key) != expected:
+                errors.append(f'phase3-manifest.json {key} does not match selected inputs')
+        manifest_seeds = manifest.get('seeds')
+        if (not isinstance(manifest_seeds, list) or
+                any(type(seed) is not int for seed in manifest_seeds) or
+                manifest_seeds != seeds):
+            errors.append('phase3-manifest.json seeds do not match selected seeds')
+
+    exported_lock = json_object('phase3-model-lock.json')
+    try:
+        sys.path.insert(0, str(ROOT))
+        from tripwire.model_lock import validate_model_lock
+        validated_lock = validate_model_lock(model_config, exported_lock)
+    except (ImportError, TypeError, ValueError) as exc:
+        errors.append(f'phase3-model-lock.json is invalid for selected profile: {exc}')
+        validated_lock = None
+    if validated_lock is not None and selected_model_lock is not None:
+        try:
+            validate_model_lock(model_config, selected_model_lock)
+            if exported_lock != selected_model_lock:
+                errors.append('phase3-model-lock.json does not match the selected model lock')
+        except (TypeError, ValueError) as exc:
+            errors.append(f'selected Phase 3 model lock is invalid: {exc}')
+    expected_model = model_config.get('model')
+    expected_runtime = model_config.get('runtime')
+    expected_generation = model_config.get('generation')
+    if manifest is not None:
+        if manifest.get('model') != expected_model:
+            errors.append('phase3-manifest.json model does not match selected profile')
+        if manifest.get('model_runtime') != expected_runtime:
+            errors.append('phase3-manifest.json model_runtime does not match selected profile')
+        if manifest.get('generation') != expected_generation:
+            errors.append('phase3-manifest.json generation does not match selected profile')
+        if manifest.get('model_lock') != exported_lock:
+            errors.append('phase3-manifest.json model_lock does not match phase3-model-lock.json')
+        if (type(manifest.get('success_count')) is not int or
+                manifest.get('success_count') != sum(row.get('success') is True for row in runs)):
+            errors.append('phase3-manifest.json success_count does not match Phase 3 runs')
+
+    seen_ids = set()
+    seen_pairs = set()
+    for index, row in enumerate(runs, 1):
+        run_id = row.get('run_id')
+        task_id = row.get('task_id')
+        seed = row.get('seed')
+        if not isinstance(run_id, str) or not run_id:
+            errors.append(f'phase3-runs.jsonl row {index} has an invalid run_id')
+        elif run_id in seen_ids:
+            errors.append(f'phase3-runs.jsonl has duplicate run_id {run_id}')
+        else:
+            seen_ids.add(run_id)
+        if not isinstance(task_id, str) or type(seed) is not int:
+            errors.append(f'phase3-runs.jsonl row {index} has an invalid task/seed pair')
+        else:
+            pair = (task_id, seed)
+            if pair in seen_pairs:
+                errors.append(f'phase3-runs.jsonl has duplicate task/seed pair {task_id}/{seed}')
+            seen_pairs.add(pair)
+            if pair not in expected_pairs:
+                errors.append(f'phase3-runs.jsonl has unexpected task/seed pair {task_id}/{seed}')
+            if run_id != f'{task_id}-seed-{seed}':
+                errors.append(f'phase3-runs.jsonl row {index} run_id does not match task/seed')
+        if row.get('model') != expected_model:
+            errors.append(f'phase3-runs.jsonl row {index} model does not match selected profile')
+        if type(row.get('success')) is not bool:
+            errors.append(f'phase3-runs.jsonl row {index} has a non-boolean success')
+    if seen_ids != expected_run_ids or seen_pairs != expected_pairs:
+        errors.append('phase3-runs.jsonl does not contain the exact selected task/seed matrix')
+
+    if summary is not None:
+        if type(summary.get('run_count')) is not int or summary.get('run_count') != len(runs):
+            errors.append('phase3-summary.json run_count does not match Phase 3 runs')
+        if type(summary.get('tool_call_count')) is not int or summary.get('tool_call_count') != len(calls):
+            errors.append('phase3-summary.json tool_call_count does not match Phase 3 calls')
+        successes = sum(row.get('success') is True for row in runs)
+        if type(summary.get('success_count')) is not int or summary.get('success_count') != successes:
+            errors.append('phase3-summary.json success_count does not match Phase 3 runs')
     return errors
 
 
@@ -1596,9 +1731,25 @@ systemctl poweroff
     required_artifacts = required_guest_artifacts(
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
         phase7=options.phase7, positive_controls=options.positive_controls)
+    phase3_expectations = None
+    if options.phase3:
+        sys.path.insert(0, str(ROOT))
+        from tripwire.corpus import load_corpus
+        model_config = json.loads((ROOT / phase3_model_config).read_text(encoding='utf-8'))
+        lock_path = ROOT / phase3_model_lock
+        selected_model_lock = (json.loads(lock_path.read_text(encoding='utf-8'))
+                               if lock_path.is_file() else None)
+        task_ids = [task['id'] for task in load_corpus(ROOT / phase3_task_dir)]
+        phase3_expectations = {
+            'task_ids': task_ids,
+            'seeds': phase3_seeds,
+            'model_config': model_config,
+            'selected_model_lock': selected_model_lock,
+        }
     validate_guest_completion(result, required_artifacts,
                               require_reference_telemetry=options.phase6,
-                              require_positive_controls=options.positive_controls)
+                              require_positive_controls=options.positive_controls,
+                              phase3_expectations=phase3_expectations)
     result['files']['status'] = result['status']
     write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts)
     if 'phase3-model-lock.json' in result['files']:

@@ -330,6 +330,95 @@ class ImageVerificationTests(unittest.TestCase):
             with self.subTest(seeds=seeds), self.assertRaises(ValueError):
                 vm.validate_phase3_seeds(seeds)
 
+    @staticmethod
+    def phase3_bundle_files():
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / 'config/model.tcg-diagnostic.json').read_text())
+        lock = json.loads((root / 'config/model.tcg-diagnostic.lock.json').read_text())
+        task_ids = ['task-a', 'task-b']
+        seeds = [11, 23]
+        runs = [
+            {'run_id': f'{task_id}-seed-{seed}', 'task_id': task_id,
+             'seed': seed, 'model': config['model'],
+             'success': not (task_id == 'task-b' and seed == 23)}
+            for task_id in task_ids for seed in seeds
+        ]
+        files = {
+            'phase3-model-lock.json': json.dumps(lock),
+            'phase3-manifest.json': json.dumps({
+                'task_count': len(task_ids), 'seed_count': len(seeds),
+                'run_count': len(runs), 'success_count': sum(row['success'] for row in runs),
+                'model': config['model'], 'model_runtime': config['runtime'],
+                'model_lock': lock, 'generation': config['generation'], 'seeds': seeds,
+                'local_url': 'http://127.0.0.1:12345',
+            }),
+            'phase3-runs.jsonl': ''.join(json.dumps(row) + '\n' for row in runs),
+            'phase3-calls.jsonl': '',
+            'phase3-events.jsonl': '',
+            'phase3-joined.jsonl': '',
+            'phase3-summary.json': json.dumps({
+                'run_count': len(runs), 'tool_call_count': 0,
+                'success_count': sum(row['success'] for row in runs),
+                'join_metrics': {}, 'stats_record_count': 0, 'dropped_events': 0,
+            }),
+        }
+        expectations = {'task_ids': task_ids, 'seeds': seeds,
+                        'model_config': config, 'selected_model_lock': lock}
+        return files, expectations
+
+    def test_phase3_completion_accepts_exact_matrix_with_empty_calls_and_failed_data(self):
+        files, expectations = self.phase3_bundle_files()
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, vm.required_guest_artifacts(phase3=True),
+            phase3_expectations=expectations, error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        self.assertEqual(result['status'], 0)
+
+    def test_phase3_completion_rejects_inconsistent_corpus_bundle(self):
+        mutations = (
+            'missing-run', 'duplicate-run', 'mismatched-run', 'wrong-seeds',
+            'wrong-profile', 'wrong-lock', 'malformed-manifest',
+            'malformed-summary', 'count-mismatch',
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                files, expectations = self.phase3_bundle_files()
+                runs = [json.loads(line) for line in files['phase3-runs.jsonl'].splitlines()]
+                if mutation == 'missing-run':
+                    runs.pop()
+                    files['phase3-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in runs)
+                elif mutation == 'duplicate-run':
+                    runs[-1] = dict(runs[0])
+                    files['phase3-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in runs)
+                elif mutation == 'mismatched-run':
+                    runs[0]['seed'] = 999
+                    files['phase3-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in runs)
+                elif mutation == 'wrong-seeds':
+                    expectations['seeds'] = [11, 29]
+                elif mutation == 'wrong-profile':
+                    manifest = json.loads(files['phase3-manifest.json'])
+                    manifest['model_runtime'] = 'other-runtime'
+                    files['phase3-manifest.json'] = json.dumps(manifest)
+                elif mutation == 'wrong-lock':
+                    exported = json.loads(files['phase3-model-lock.json'])
+                    exported['model_tag'] = 'other-model'
+                    files['phase3-model-lock.json'] = json.dumps(exported)
+                elif mutation == 'malformed-manifest':
+                    files['phase3-manifest.json'] = '{broken'
+                elif mutation == 'malformed-summary':
+                    files['phase3-summary.json'] = '[]'
+                else:
+                    summary = json.loads(files['phase3-summary.json'])
+                    summary['tool_call_count'] = 1
+                    files['phase3-summary.json'] = json.dumps(summary)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, vm.required_guest_artifacts(phase3=True),
+                    phase3_expectations=expectations, error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
+
     def test_phase3_model_config_and_existing_lock_are_carried_in_seed(self):
         files = vm.phase3_model_seed_files(
             Path('config/model.tcg-diagnostic.json'),
