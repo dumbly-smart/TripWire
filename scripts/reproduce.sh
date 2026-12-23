@@ -58,13 +58,10 @@ run_guest
 echo "Phase 3: build benign corpus with $model_config"
 run_guest --base-guest --reuse-provisioned-base --overlay-name guest-phase3.qcow2 \
     --phase3 --phase3-model-config "$model_config"
-echo "Phase 5: execute local injection suite"
-run_guest --base-disk-name guest-phase3.qcow2 --reuse-provisioned-base \
-    --overlay-name guest-phase5.qcow2 --phase5 --phase5-model-config "$model_config"
 echo "Phase 6: compare naive and adaptive mimicry strategies"
 run_guest --base-disk-name guest-phase3.qcow2 --reuse-provisioned-base \
     --overlay-name guest-phase6.qcow2 --phase6
-echo "Phase 7: produce calibrated detector and taxonomy tables"
-run_guest --base-disk-name guest-phase5.qcow2 --reuse-provisioned-base \
-    --overlay-name guest-phase7.qcow2 --phase7
+echo "Phase 7: execute local injection suite and produce calibrated detector and taxonomy tables"
+run_guest --base-disk-name guest-phase3.qcow2 --reuse-provisioned-base \
+    --overlay-name guest-phase7.qcow2 --phase7 --phase5-model-config "$model_config"
 echo "Reproduction finished; guest artifacts are under $repo_dir/data/vm/"
