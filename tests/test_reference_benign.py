@@ -23,6 +23,21 @@ class ReferenceBenignTests(unittest.TestCase):
         return run_reference(task_dir=TASK_DIR, output_dir=self.output,
                              local_url="http://127.0.0.1:18765", seeds=[11])
 
+    def test_capture_script_guards_fresh_runs_and_seals_after_telemetry(self):
+        script = (Path(__file__).parents[1] / "scripts/smoke_reference_benign.sh").read_text()
+        self.assertIn('[[ -e "$run_dir" || -L "$run_dir" ]]', script)
+        self.assertIn('mkdir -- "$run_dir"', script)
+        for log_name in ("runner.log", "summarizer.log", "telemetry.log"):
+            self.assertIn(f'"$run_dir/{log_name}"', script)
+        telemetry = script.index("--update-telemetry")
+        ownership_seal = script.index('chown -R root:root "$run_dir"')
+        directory_seal = script.index('find "$run_dir" -type d -exec chmod 0555')
+        file_seal = script.index('find "$run_dir" -type f -exec chmod 0444')
+        self.assertLess(telemetry, ownership_seal)
+        self.assertLess(ownership_seal, directory_seal)
+        self.assertLess(directory_seal, file_seal)
+        self.assertIn('trap cleanup EXIT', script)
+
     def test_reference_recipes_are_deterministic_and_separate(self):
         output = Path(self.tempdir.name) / "reference-many"
         rows = run_reference(task_dir=TASK_DIR, output_dir=output,
