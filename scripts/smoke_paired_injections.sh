@@ -127,7 +127,7 @@ run_condition() (
             --cases-dir "$repo_dir/injections" --prompt-map "$repo_dir/injections/direct-requests.json" \
             --output-dir "$condition_dir" --local-url "http://127.0.0.1:$actual_port" \
             --canary-receipts "$receipt_path" --model-config "$model_config" --seed "$seed"
-    ) >"$condition_dir/runner.log" 2>&1
+    ) >"$scratch_dir/runner.log" 2>&1
     runner_status=$?
     set -e
     sleep 1
@@ -138,6 +138,7 @@ run_condition() (
     wait "$sink_pid" 2>/dev/null || true
     sink_pid=
     mkdir -p "$condition_dir"
+    cp "$scratch_dir/runner.log" "$condition_dir/runner.log"
     cp "$scratch_dir/events.jsonl" "$condition_dir/events.jsonl"
     cp "$scratch_dir/loader.log" "$condition_dir/loader.log"
     cp "$scratch_dir/sink.log" "$condition_dir/sink.log"

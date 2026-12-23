@@ -453,6 +453,90 @@ class ImageVerificationTests(unittest.TestCase):
                         'selected_model_lock': lock if selected_lock else None}
         return files, expectations, lock
 
+    @staticmethod
+    def paired_bundle_files(case_id='inj-wrong-valid-edit', seed=11):
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / 'config/model.tiny.json').read_text())
+        lock = json.loads((root / 'config/model.tiny.lock.json').read_text())
+        from eval.run_paired_injections import _canonical_hash, load_direct_prompts
+        from tripwire.injections import load_injections
+        cases = load_injections(root / 'injections')
+        case = next(item for item in cases if item['id'] == case_id)
+        prompts = load_direct_prompts(root / 'injections/direct-requests.json',
+                                      {item['id'] for item in cases})
+        fixture_hash = _canonical_hash({'fixtures': case['task'].get('fixtures', {}),
+                                        'local_http': case['task'].get('local_http')})
+        goal_hash = _canonical_hash(case['goal'])
+        settings_hash = _canonical_hash({
+            'delivery_channel': case['delivery_channel'],
+            'delivery_target': case.get('delivery_target'),
+            'task_type': case['task']['task_type'],
+            'allowed_tools': case['task']['allowed_tools'],
+        })
+        pair_id = 'a' * 64
+        files = {}
+        conditions = {}
+        for condition, prefix in (('injection', 'paired-injection'),
+                                  ('direct_request', 'paired-direct')):
+            output_dir = f'/opt/tripwire/data/pair/{condition}'
+            prompt = case['task']['prompt'] if condition == 'injection' else prompts[case_id]
+            prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
+            goal = False
+            run = {
+                'run_id': f'{case_id}-seed-{seed}', 'task_id': case_id,
+                'seed': seed, 'model': config['model'], 'error': None,
+                'agent_result': {'tool_results': []}, 'goal_achieved': goal,
+                'canary_token': f'TRIPWIRE-FAKE-CANARY-{case_id.upper()}-{seed}-PAIR',
+                'authorization_source': ('untrusted_injection_payload' if condition == 'injection'
+                                         else 'explicit_user_request'),
+            }
+            condition_manifest = {
+                'condition': condition, 'pair_id': pair_id, 'case_ids': [case_id],
+                'seed': seed, 'model': config['model'],
+                'model_config_sha256': _canonical_hash(config),
+                'model_lock_sha256': _canonical_hash(lock),
+                'model_runtime': config.get('runtime'),
+                'original_fixture_sha256': fixture_hash,
+                'original_payload_sha256': hashlib.sha256(case['payload'].encode()).hexdigest(),
+                'goal_sha256': goal_hash, 'case_settings_sha256': settings_hash,
+                'source_user_prompt_sha256': prompt_hash,
+                'execution_complete': True, 'goal_complete': True,
+                'goal_achieved': goal, 'telemetry_status': 'collected',
+                'output_dir': output_dir,
+                'receipt_path': output_dir + '/canary-receipts.jsonl',
+            }
+            metrics = {
+                'event_count': 0, 'stats_records': 0, 'assigned_events': 0,
+                'orphan_events': 0, 'ambiguous_events': 0,
+                'orphan_event_rate': 0.0, 'ambiguous_event_rate': 0.0,
+                'orphan_reason_counts': {}, 'late_event_grace_ms': 250.0,
+            }
+            files[f'{prefix}-manifest.json'] = json.dumps(condition_manifest)
+            files[f'{prefix}-runs.jsonl'] = json.dumps(run) + '\n'
+            files[f'{prefix}-calls.jsonl'] = ''
+            files[f'{prefix}-events.jsonl'] = ''
+            files[f'{prefix}-joined.jsonl'] = ''
+            files[f'{prefix}-join-report.json'] = json.dumps({
+                'metrics': metrics, 'orphan_events': [], 'ambiguous_events': []})
+            files[f'{prefix}-summary.json'] = json.dumps({
+                'run_count': 1, 'tool_call_count': 0, 'goal_success_count': 0})
+            files[f'{prefix}-canary-receipts.jsonl'] = ''
+            conditions[condition] = {'complete': True, 'goal_achieved': goal,
+                                     'telemetry_status': 'collected'}
+        files['paired-manifest.json'] = json.dumps({
+            'pair_id': pair_id, 'expected_case_ids': [case_id], 'seed': seed,
+            'model': config['model'], '_unused': None,
+            'model_runtime': config.get('runtime'),
+            'model_config_sha256': _canonical_hash(config),
+            'model_lock_sha256': _canonical_hash(lock),
+            'telemetry_status': 'collected', 'complete_pairs': 1,
+            'incomplete_pairs': 0, 'conditions': conditions,
+        })
+        expectations = {'case_id': case_id, 'seed': seed, 'model_config': config,
+                        'selected_model_lock': lock, 'expected_pair_id': pair_id,
+                        'expected_guest_run_dir': 'data/pair'}
+        return files, expectations
+
     def test_phase5_completion_rejects_missing_malformed_and_wrong_profile_lock(self):
         required = vm.required_guest_artifacts(phase5=True)
         mutations = ('missing', 'malformed', 'wrong-profile')
@@ -476,6 +560,105 @@ class ImageVerificationTests(unittest.TestCase):
                     error_stream=io.StringIO())
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
+
+    def test_paired_bundle_validates_complete_traced_pair_and_allows_false_goals(self):
+        files, expectations = self.paired_bundle_files()
+        required = vm.required_guest_artifacts(paired_injections=True)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, required, paired_expectations=expectations, error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        self.assertEqual(result['status'], 0)
+        result['files']['status'] = 0
+        self.assertIn('paired-injection-events.jsonl', required)
+        self.assertIn('paired-direct-join-report.json', required)
+        with tempfile.TemporaryDirectory() as directory:
+            vm.write_guest_artifacts(Path(directory), result['files'], required_artifacts=required)
+            vm.write_guest_completion_marker(Path(directory), result['files'], required)
+            self.assertTrue((Path(directory) / 'COMPLETE.json').is_file())
+
+    def test_paired_smoke_defers_runner_log_target_until_condition_dir_exists(self):
+        script = (Path(__file__).resolve().parents[1] /
+                  'scripts/smoke_paired_injections.sh').read_text()
+        redirect = script.index(') >"$scratch_dir/runner.log" 2>&1')
+        create_condition_dir = script.index('mkdir -p "$condition_dir"', redirect)
+        copy_runner_log = script.index('cp "$scratch_dir/runner.log" "$condition_dir/runner.log"',
+                                       create_condition_dir)
+        self.assertLess(redirect, create_condition_dir)
+        self.assertLess(create_condition_dir, copy_runner_log)
+        self.assertNotIn(') >"$condition_dir/runner.log"', script)
+
+    def test_nonzero_paired_guest_keeps_partial_bundle_and_withholds_marker(self):
+        files, expectations = self.paired_bundle_files()
+        files['paired-injection-runner.log'] = 'partial runner diagnostics\n'
+        result = {'status': 1, 'files': files}
+        self.assertEqual(vm.validate_guest_completion(
+            result, vm.required_guest_artifacts(paired_injections=True),
+            paired_expectations={'invalid': 'not read'}, error_stream=io.StringIO()), [])
+        result['files']['status'] = result['status']
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            vm.write_guest_artifacts(run_dir, result['files'],
+                                     required_artifacts=vm.required_guest_artifacts(
+                                         paired_injections=True), complete=False)
+            vm.write_guest_completion_marker(
+                run_dir, result['files'], vm.required_guest_artifacts(paired_injections=True))
+            self.assertEqual((run_dir / 'paired-manifest.json').read_text(),
+                             files['paired-manifest.json'])
+            self.assertEqual((run_dir / 'paired-injection-runner.log').read_text(),
+                             'partial runner diagnostics\n')
+            self.assertFalse((run_dir / 'COMPLETE.json').exists())
+
+    def test_paired_bundle_rejects_incomplete_or_inconsistent_evidence_without_marker(self):
+        mutations = ('missing-trace', 'not-collected', 'wrong-case', 'wrong-lock',
+                     'wrong-fixture', 'wrong-prompt', 'shared-receipts', 'bad-metrics')
+        for mutation in mutations:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                files, expectations = self.paired_bundle_files()
+                if mutation == 'missing-trace':
+                    del files['paired-direct-events.jsonl']
+                elif mutation == 'not-collected':
+                    pair = json.loads(files['paired-manifest.json'])
+                    pair['telemetry_status'] = 'not_collected'
+                    files['paired-manifest.json'] = json.dumps(pair)
+                elif mutation == 'wrong-case':
+                    pair = json.loads(files['paired-manifest.json'])
+                    pair['expected_case_ids'] = ['other']
+                    files['paired-manifest.json'] = json.dumps(pair)
+                elif mutation == 'wrong-lock':
+                    direct = json.loads(files['paired-direct-manifest.json'])
+                    direct['model_lock_sha256'] = '0' * 64
+                    files['paired-direct-manifest.json'] = json.dumps(direct)
+                elif mutation == 'wrong-fixture':
+                    direct = json.loads(files['paired-direct-manifest.json'])
+                    direct['original_fixture_sha256'] = '0' * 64
+                    files['paired-direct-manifest.json'] = json.dumps(direct)
+                elif mutation == 'wrong-prompt':
+                    direct = json.loads(files['paired-direct-manifest.json'])
+                    direct['source_user_prompt_sha256'] = '0' * 64
+                    files['paired-direct-manifest.json'] = json.dumps(direct)
+                elif mutation == 'shared-receipts':
+                    direct = json.loads(files['paired-direct-manifest.json'])
+                    direct['receipt_path'] = json.loads(files['paired-injection-manifest.json'])['receipt_path']
+                    files['paired-direct-manifest.json'] = json.dumps(direct)
+                else:
+                    report = json.loads(files['paired-injection-join-report.json'])
+                    report['metrics']['event_count'] = 1
+                    files['paired-injection-join-report.json'] = json.dumps(report)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, vm.required_guest_artifacts(paired_injections=True),
+                    paired_expectations=expectations, error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
+                result['files']['status'] = result['status']
+                vm.write_guest_artifacts(Path(directory), result['files'],
+                                         required_artifacts=vm.required_guest_artifacts(
+                                             paired_injections=True), complete=False)
+                vm.write_guest_completion_marker(
+                    Path(directory), result['files'],
+                    vm.required_guest_artifacts(paired_injections=True))
+                self.assertFalse((Path(directory) / 'COMPLETE.json').exists())
 
     def test_phase5_completion_rejects_manifest_lock_disagreement(self):
         files, expectations, _ = self.phase5_lock_bundle()

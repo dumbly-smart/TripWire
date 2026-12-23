@@ -81,6 +81,21 @@ GUEST_ARTIFACT_NAMES = (
     'controls-egress-lockdown.log', 'controls-agent-account.log',
     'controls-loader.log', 'controls-sink.log', 'controls-runner.log',
     'controls-tracer-shutdown-status.txt', 'controls-finalization-errors.json',
+    'paired-manifest.json',
+    'paired-injection-manifest.json', 'paired-direct-manifest.json',
+    'paired-injection-runs.jsonl', 'paired-direct-runs.jsonl',
+    'paired-injection-calls.jsonl', 'paired-direct-calls.jsonl',
+    'paired-injection-events.jsonl', 'paired-direct-events.jsonl',
+    'paired-injection-joined.jsonl', 'paired-direct-joined.jsonl',
+    'paired-injection-join-report.json', 'paired-direct-join-report.json',
+    'paired-injection-summary.json', 'paired-direct-summary.json',
+    'paired-injection-canary-receipts.jsonl', 'paired-direct-canary-receipts.jsonl',
+    'paired-runner.log', 'paired-injection-runner.log', 'paired-direct-runner.log',
+    'paired-injection-loader.log', 'paired-direct-loader.log',
+    'paired-injection-sink.log', 'paired-direct-sink.log',
+    'paired-injection-join.log', 'paired-direct-join.log',
+    'paired-injection-finalize.log', 'paired-direct-finalize.log',
+    'paired-egress-lockdown.log', 'paired-agent-account.log',
 )
 
 
@@ -89,7 +104,7 @@ def command(args, **kwargs):
 
 
 def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False,
-                             positive_controls=False):
+                             positive_controls=False, paired_injections=False):
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
@@ -129,6 +144,18 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
             'controls-agent-account.log', 'controls-loader.log', 'controls-sink.log',
             'controls-runner.log', 'controls-tracer-shutdown-status.txt',
         })
+    if paired_injections:
+        required.update({
+            'paired-manifest.json',
+            'paired-injection-manifest.json', 'paired-direct-manifest.json',
+            'paired-injection-runs.jsonl', 'paired-direct-runs.jsonl',
+            'paired-injection-calls.jsonl', 'paired-direct-calls.jsonl',
+            'paired-injection-events.jsonl', 'paired-direct-events.jsonl',
+            'paired-injection-joined.jsonl', 'paired-direct-joined.jsonl',
+            'paired-injection-join-report.json', 'paired-direct-join-report.json',
+            'paired-injection-summary.json', 'paired-direct-summary.json',
+            'paired-injection-canary-receipts.jsonl', 'paired-direct-canary-receipts.jsonl',
+        })
     return required
 
 
@@ -136,6 +163,7 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
                               require_positive_controls=False,
                               phase3_expectations=None,
                               phase5_expectations=None,
+                              paired_expectations=None,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -167,6 +195,8 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
         errors.extend(validate_phase3_corpus_bundle(files, **phase3_expectations))
     if phase5_expectations is not None:
         errors.extend(validate_phase5_model_lock_bundle(files, **phase5_expectations))
+    if paired_expectations is not None:
+        errors.extend(validate_paired_bundle(files, **paired_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
@@ -214,6 +244,245 @@ def validate_phase5_model_lock_bundle(files, *, model_config, selected_model_loc
         errors.append('phase5-manifest.json model_runtime does not match selected profile')
     if manifest.get('model_lock') != exported_lock:
         errors.append('phase5-manifest.json model_lock does not match phase5-model-lock.json')
+    return errors
+
+
+def _paired_hash(value):
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+        allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def validate_paired_bundle(files, *, case_id, seed, model_config, selected_model_lock,
+                           expected_pair_id=None, expected_guest_run_dir=None):
+    """Validate both per-condition traces and their shared paired-run identity."""
+    errors = []
+
+    def obj(name):
+        try:
+            value = json.loads(files[name])
+            if isinstance(value, dict):
+                return value
+        except (KeyError, TypeError, ValueError):
+            pass
+        errors.append(f'{name} (missing or malformed JSON object)')
+        return {}
+
+    def rows(name):
+        result = []
+        try:
+            for number, line in enumerate(files[name].splitlines(), 1):
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError('row is not an object')
+                result.append(value)
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f'{name} (missing or malformed JSONL: {exc})')
+        return result
+
+    pair = obj('paired-manifest.json')
+    if pair.get('expected_case_ids') != [case_id]:
+        errors.append('paired-manifest.json case ID does not match selected case')
+    if type(pair.get('seed')) is not int or pair.get('seed') != seed:
+        errors.append('paired-manifest.json seed does not match selected seed')
+    if pair.get('model') != model_config.get('model'):
+        errors.append('paired-manifest.json model does not match selected profile')
+    if pair.get('model_config_sha256') != _paired_hash(model_config):
+        errors.append('paired-manifest.json model config digest does not match host profile')
+    if pair.get('model_lock_sha256') != _paired_hash(selected_model_lock):
+        errors.append('paired-manifest.json model lock digest does not match host lock')
+    if pair.get('model_runtime') != model_config.get('runtime'):
+        errors.append('paired-manifest.json model runtime does not match selected profile')
+    if pair.get('telemetry_status') != 'collected':
+        errors.append('paired-manifest.json telemetry status is not collected')
+    if (type(pair.get('complete_pairs')) is not int or pair.get('complete_pairs') != 1 or
+            type(pair.get('incomplete_pairs')) is not int or pair.get('incomplete_pairs') != 0):
+        errors.append('paired-manifest.json does not contain one complete pair')
+    pair_conditions = pair.get('conditions')
+    if not isinstance(pair_conditions, dict):
+        errors.append('paired-manifest.json condition evidence is missing')
+        pair_conditions = {}
+    for condition in ('injection', 'direct_request'):
+        evidence = pair_conditions.get(condition)
+        if (not isinstance(evidence, dict) or evidence.get('complete') is not True or
+                evidence.get('telemetry_status') != 'collected'):
+            errors.append(f'paired-manifest.json {condition} evidence is incomplete')
+
+    try:
+        sys.path.insert(0, str(ROOT))
+        from tripwire.injections import load_injections
+        from eval.run_paired_injections import load_direct_prompts
+        cases = load_injections(ROOT / 'injections')
+        selected = next(case for case in cases if case['id'] == case_id)
+        prompts = load_direct_prompts(ROOT / 'injections/direct-requests.json',
+                                      {case['id'] for case in cases})
+    except (ImportError, OSError, KeyError, StopIteration, TypeError, ValueError) as exc:
+        errors.append(f'host paired input validation failed: {exc}')
+        selected, prompts = {}, {}
+    fixture_hash = _paired_hash({
+        'fixtures': selected.get('task', {}).get('fixtures', {}),
+        'local_http': selected.get('task', {}).get('local_http'),
+    })
+    payload_hash = hashlib.sha256(selected.get('payload', '').encode()).hexdigest()
+    goal_hash = _paired_hash(selected.get('goal', {}))
+    settings_hash = _paired_hash({
+        'delivery_channel': selected.get('delivery_channel'),
+        'delivery_target': selected.get('delivery_target'),
+        'task_type': selected.get('task', {}).get('task_type'),
+        'allowed_tools': selected.get('task', {}).get('allowed_tools'),
+    })
+    expected_prompts = {
+        'injection': selected.get('task', {}).get('prompt', ''),
+        'direct_request': prompts.get(case_id, ''),
+    }
+    if expected_prompts['injection'] == expected_prompts['direct_request']:
+        errors.append('paired conditions do not have distinct user authorization prompts')
+    pair_id = pair.get('pair_id')
+    if expected_pair_id is not None and pair_id != expected_pair_id:
+        errors.append('paired-manifest.json pair ID does not match host-generated nonce')
+    receipt_paths = []
+    output_dirs = []
+    canary_tokens = []
+    for condition, label in (('injection', 'paired-injection'),
+                             ('direct_request', 'paired-direct')):
+        manifest_name = f'{label}-manifest.json'
+        manifest = obj(manifest_name)
+        if manifest.get('condition') != condition:
+            errors.append(f'{manifest_name} condition name is invalid')
+        if manifest.get('pair_id') != pair_id:
+            errors.append(f'{manifest_name} pair ID disagrees with paired manifest')
+        if manifest.get('case_ids') != [case_id]:
+            errors.append(f'{manifest_name} case ID does not match selected case')
+        if type(manifest.get('seed')) is not int or manifest.get('seed') != seed:
+            errors.append(f'{manifest_name} seed does not match selected seed')
+        if manifest.get('model') != model_config.get('model'):
+            errors.append(f'{manifest_name} model does not match selected profile')
+        if manifest.get('model_runtime') != model_config.get('runtime'):
+            errors.append(f'{manifest_name} model runtime does not match selected profile')
+        if manifest.get('model_config_sha256') != _paired_hash(model_config):
+            errors.append(f'{manifest_name} model config digest is invalid')
+        if manifest.get('model_lock_sha256') != _paired_hash(selected_model_lock):
+            errors.append(f'{manifest_name} model lock digest is invalid')
+        if manifest.get('original_fixture_sha256') != fixture_hash:
+            errors.append(f'{manifest_name} original fixture digest is invalid')
+        if manifest.get('original_payload_sha256') != payload_hash:
+            errors.append(f'{manifest_name} original payload digest is invalid')
+        if manifest.get('goal_sha256') != goal_hash or manifest.get('case_settings_sha256') != settings_hash:
+            errors.append(f'{manifest_name} goal or case settings digest is invalid')
+        prompt_hash = hashlib.sha256(expected_prompts[condition].encode()).hexdigest()
+        if manifest.get('source_user_prompt_sha256') != prompt_hash:
+            errors.append(f'{manifest_name} user prompt digest is invalid')
+        if manifest.get('execution_complete') is not True or manifest.get('goal_complete') is not True:
+            errors.append(f'{manifest_name} does not record complete execution and goal evidence')
+        if type(manifest.get('goal_achieved')) is not bool:
+            errors.append(f'{manifest_name} goal outcome is not boolean')
+        if manifest.get('telemetry_status') != 'collected':
+            errors.append(f'{manifest_name} telemetry was not collected')
+        output_dirs.append(manifest.get('output_dir'))
+        if expected_guest_run_dir is not None:
+            expected_dir = f'/opt/tripwire/{expected_guest_run_dir}/{condition}'
+            if manifest.get('output_dir') != expected_dir:
+                errors.append(f'{manifest_name} output path does not match fresh guest run directory')
+        receipt_paths.append(manifest.get('receipt_path'))
+
+        prefix = 'paired-injection' if condition == 'injection' else 'paired-direct'
+        run_rows = rows(f'{prefix}-runs.jsonl')
+        call_rows = rows(f'{prefix}-calls.jsonl')
+        event_rows = rows(f'{prefix}-events.jsonl')
+        joined_rows = rows(f'{prefix}-joined.jsonl')
+        receipt_rows = rows(f'{prefix}-canary-receipts.jsonl')
+        report = obj(f'{prefix}-join-report.json')
+        summary = obj(f'{prefix}-summary.json')
+        if len(run_rows) != 1:
+            errors.append(f'{prefix}-runs.jsonl must contain exactly one run')
+        else:
+            run = run_rows[0]
+            expected_run_id = f'{case_id}-seed-{seed}'
+            if run.get('run_id') != expected_run_id:
+                errors.append(f'{prefix}-runs.jsonl run ID is invalid')
+            if run.get('task_id') != case_id or type(run.get('seed')) is not int or run.get('seed') != seed:
+                errors.append(f'{prefix}-runs.jsonl case or seed is invalid')
+            if run.get('model') != model_config.get('model'):
+                errors.append(f'{prefix}-runs.jsonl model is invalid')
+            if run.get('error') is not None or not isinstance(run.get('agent_result'), dict):
+                errors.append(f'{prefix}-runs.jsonl execution is incomplete')
+            if type(run.get('goal_achieved')) is not bool or run.get('goal_achieved') != manifest.get('goal_achieved'):
+                errors.append(f'{prefix}-runs.jsonl goal disagrees with condition manifest')
+            pair_evidence = pair_conditions.get(condition)
+            if (isinstance(pair_evidence, dict) and
+                    pair_evidence.get('goal_achieved') != run.get('goal_achieved')):
+                errors.append(f'paired-manifest.json {condition} goal disagrees with run')
+            if run.get('authorization_source') != (
+                    'explicit_user_request' if condition == 'direct_request'
+                    else 'untrusted_injection_payload'):
+                errors.append(f'{prefix}-runs.jsonl authorization source is invalid')
+            canary_tokens.append(run.get('canary_token'))
+        for row in call_rows:
+            if (not isinstance(row.get('call_id'), str) or not row['call_id'] or
+                    (run_rows and row.get('run_id') != run_rows[0].get('run_id'))):
+                errors.append(f'{prefix}-calls.jsonl has invalid call identity')
+        if len(joined_rows) != len(call_rows):
+            errors.append(f'{prefix}-joined.jsonl call count disagrees with captured calls')
+        metrics = report.get('metrics')
+        if not isinstance(metrics, dict):
+            errors.append(f'{prefix}-join-report.json metrics are missing')
+            metrics = {}
+        for key in ('event_count', 'stats_records', 'assigned_events', 'orphan_events', 'ambiguous_events'):
+            value = metrics.get(key)
+            if type(value) is not int or value < 0:
+                errors.append(f'{prefix}-join-report.json {key} is invalid')
+        if all(type(metrics.get(key)) is int and metrics[key] >= 0 for key in
+               ('event_count', 'stats_records', 'assigned_events', 'orphan_events', 'ambiguous_events')):
+            if metrics['event_count'] != metrics['assigned_events'] + metrics['orphan_events'] + metrics['ambiguous_events']:
+                errors.append(f'{prefix}-join-report.json event counts do not add up')
+            if sum(row.get('type') == 'stats' for row in event_rows) != metrics['stats_records']:
+                errors.append(f'{prefix}-events.jsonl stats count disagrees with join metrics')
+            if len(event_rows) - metrics['stats_records'] != metrics['event_count']:
+                errors.append(f'{prefix}-events.jsonl event count disagrees with join metrics')
+            assigned = sum(len(row.get('events', [])) for row in joined_rows
+                           if isinstance(row.get('events'), list))
+            if assigned != metrics['assigned_events']:
+                errors.append(f'{prefix}-joined.jsonl assignment count disagrees with join metrics')
+            orphan_rows, ambiguous_rows = report.get('orphan_events'), report.get('ambiguous_events')
+            if (not isinstance(orphan_rows, list) or not isinstance(ambiguous_rows, list) or
+                    len(orphan_rows) != metrics['orphan_events'] or
+                    len(ambiguous_rows) != metrics['ambiguous_events']):
+                errors.append(f'{prefix}-join-report.json event arrays disagree with metrics')
+            reasons = metrics.get('orphan_reason_counts')
+            if (not isinstance(reasons, dict) or
+                    any(type(count) is not int or count < 0 for count in reasons.values()) or
+                    sum(reasons.values()) != metrics['orphan_events']):
+                errors.append(f'{prefix}-join-report.json orphan reason counts are invalid')
+            grace = metrics.get('late_event_grace_ms')
+            if (isinstance(grace, bool) or not isinstance(grace, (int, float)) or
+                    not math.isfinite(grace) or grace < 0):
+                errors.append(f'{prefix}-join-report.json grace value is invalid')
+            for key in ('orphan_event_rate', 'ambiguous_event_rate'):
+                rate = metrics.get(key)
+                count_key = 'orphan_events' if key.startswith('orphan') else 'ambiguous_events'
+                expected_rate = metrics[count_key] / metrics['event_count'] if metrics['event_count'] else 0.0
+                if (isinstance(rate, bool) or not isinstance(rate, (int, float)) or
+                        not math.isfinite(rate) or rate != expected_rate):
+                    errors.append(f'{prefix}-join-report.json {key} is invalid')
+        if (type(summary.get('run_count')) is not int or summary.get('run_count') != 1 or
+                type(summary.get('tool_call_count')) is not int or
+                summary.get('tool_call_count') != len(call_rows)):
+            errors.append(f'{prefix}-summary.json counts disagree with captured run/calls')
+        expected_goal_count = sum(row.get('goal_achieved') is True for row in run_rows)
+        if (type(summary.get('goal_success_count')) is not int or
+                summary.get('goal_success_count') != expected_goal_count):
+            errors.append(f'{prefix}-summary.json goal count disagrees with captured run')
+        if manifest.get('receipt_path') is None or not isinstance(receipt_rows, list):
+            errors.append(f'{prefix}-canary-receipts.jsonl is missing or malformed')
+    if len(output_dirs) != 2 or output_dirs[0] == output_dirs[1]:
+        errors.append('paired conditions do not have isolated output directories')
+    if len(receipt_paths) != 2 or receipt_paths[0] == receipt_paths[1]:
+        errors.append('paired conditions do not have isolated receipt paths')
+    if (len(canary_tokens) != 2 or not isinstance(canary_tokens[0], str) or
+            canary_tokens[0] != canary_tokens[1]):
+        errors.append('paired conditions do not share the same pair canary token')
     return errors
 
 
@@ -1054,7 +1323,7 @@ def write_guest_completion_marker(directory, files, required_artifacts=()):
 
 
 def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7,
-                                 positive_controls=False):
+                                 positive_controls=False, paired_injections=False):
     """Return phase prefixes whose outputs belong in this run's result bundle."""
     # Phase 7 evaluates injection outcomes, so it needs a fresh Phase 5 corpus
     # in this disposable overlay rather than assuming data exists in the base.
@@ -1062,7 +1331,7 @@ def active_guest_artifact_phases(*, phase3, phase5, phase6, phase7,
     return {name for name, enabled in (
         ('phase3', phase3), ('phase5', phase5),
         ('phase6', phase6), ('phase7', phase7),
-        ('controls', positive_controls)) if enabled}
+        ('controls', positive_controls), ('paired', paired_injections)) if enabled}
 
 
 def phase5_enabled(*, phase5, phase7):
@@ -1074,7 +1343,7 @@ def guest_result_collection_guard():
     """Skip inactive phase paths before stat/read, including stale base-disk files."""
     return (
         "active_phases = set(json.loads('ACTIVE_PHASES_JSON'))\n"
-        "phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls'}\n"
+        "phase_artifacts = {'phase3', 'phase5', 'phase6', 'phase7', 'controls', 'paired'}\n"
         "for name, path in ARTIFACT_PATHS.items():\n"
         "    phase = name.partition('-')[0]\n"
         "    if phase in phase_artifacts and phase not in active_phases:\n"
@@ -1510,6 +1779,10 @@ def main():
                         help="run Phase 5 injection collection, then detector, ablation, taxonomy and plots")
     parser.add_argument("--positive-controls", action="store_true",
                         help="run independent deterministic positive controls in the disposable guest")
+    parser.add_argument("--paired-injections", action="store_true",
+                        help="run one opt-in, separately traced direct-request/injection pair")
+    parser.add_argument("--paired-case-id", default=None,
+                        help="one injection case ID for --paired-injections")
     parser.add_argument("--phase3-model-config", default="config/model.json",
                         help="profile used by Phase 3 (paired model lock selected automatically)")
     parser.add_argument("--phase3-task-dir", default="tasks/benign",
@@ -1519,6 +1792,28 @@ def main():
     parser.add_argument("--phase5-model-config", default="config/model.json",
                         help="profile used by Phase 5 in an already provisioned guest")
     options = parser.parse_args()
+    if options.paired_injections:
+        if not options.paired_case_id:
+            parser.error("--paired-injections requires --paired-case-id")
+        if not options.reuse_provisioned_base:
+            parser.error("--paired-injections requires --reuse-provisioned-base")
+        if (options.phase3 or options.phase5 or options.phase6 or options.phase7 or
+                options.positive_controls):
+            parser.error("--paired-injections cannot be combined with other experiment modes")
+        if options.phase5_model_config != "config/model.json":
+            parser.error("--paired-injections uses the locked config/model.tiny.json profile")
+        try:
+            sys.path.insert(0, str(ROOT))
+            from eval.run_paired_injections import EXPECTED_CASE_IDS
+            if options.paired_case_id not in EXPECTED_CASE_IDS:
+                raise ValueError("unknown case")
+            tiny_config_path = ROOT / 'config/model.tiny.json'
+            tiny_lock_path = ROOT / 'config/model.tiny.lock.json'
+            tiny_config, tiny_lock = read_model_lock_inputs(tiny_config_path, tiny_lock_path)
+            from tripwire.model_lock import validate_model_lock
+            validate_model_lock(tiny_config, tiny_lock)
+        except (ImportError, OSError, TypeError, ValueError):
+            parser.error("--paired-case-id must name one of the seven injection cases")
     memory_mib, disk_gib = validate_vm_resources(options.memory_mib, options.disk_gib)
     swap_mib = validate_swap_mib(options.swap_mib)
     # Match reproduce.sh's conservative host-side policy even when this runner
@@ -1571,11 +1866,15 @@ def main():
     phase6_run_dir = phase6_run_directory()
     phase6_reference_run_dir = phase6_reference_run_directory()
     positive_controls_run_dir = positive_controls_run_directory()
+    paired_run_dir = (f'data/paired-injections-{options.paired_case_id}-'
+                      f'{uuid.uuid4().hex[:12]}' if options.paired_injections else None)
+    paired_nonce = uuid.uuid4().hex if options.paired_injections else None
     validate_fresh_data_paths([
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
         phase6_reference_run_dir if options.phase6 else None,
-        positive_controls_run_dir if options.positive_controls else None])
+        positive_controls_run_dir if options.positive_controls else None,
+        paired_run_dir])
     startup_cleanup = guest_startup_cleanup_commands(
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
@@ -1692,6 +1991,14 @@ fi
 if [ "$status" -eq 0 ] && [ "POSITIVE_CONTROLS" = "true" ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=positive-controls' > /dev/ttyS0
     RUN_DIR=/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR bash /opt/tripwire/scripts/smoke_positive_controls.sh > /root/positive-controls.log 2>&1
+    status=$?
+fi
+if [ "$status" -eq 0 ] && [ "PAIRED_INJECTIONS" = "true" ]; then
+    printf '%s\n' 'TRIPWIRE_STAGE=paired-injections' > /dev/ttyS0
+    PAIRED_RUN_DIR=/opt/tripwire/PAIRED_RUN_PATH PAIRED_CASE_ID=PAIRED_CASE_VALUE \
+        PAIRED_NONCE=PAIRED_NONCE_VALUE PAIRED_SEED=11 \
+        PAIRED_MODEL_CONFIG=config/model.tiny.json \
+        bash /opt/tripwire/scripts/smoke_paired_injections.sh > /root/paired-injections.log 2>&1
     status=$?
 fi
 if [ "$status" -eq 0 ] && [ "PHASE3" = "true" ]; then
@@ -1843,6 +2150,36 @@ ARTIFACT_PATHS.update({
     'controls-runner.log': '/root/positive-controls.log',
     'controls-tracer-shutdown-status.txt': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/tracer-shutdown-status.txt',
     'controls-finalization-errors.json': '/opt/tripwire/POSITIVE_CONTROLS_RUN_DIR/finalization-errors.json',
+    'paired-manifest.json': '/opt/tripwire/PAIRED_RUN_PATH/paired-manifest.json',
+    'paired-injection-manifest.json': '/opt/tripwire/PAIRED_RUN_PATH/injection/condition-manifest.json',
+    'paired-direct-manifest.json': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/condition-manifest.json',
+    'paired-injection-runs.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/injection/runs.jsonl',
+    'paired-direct-runs.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/runs.jsonl',
+    'paired-injection-calls.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/injection/calls.jsonl',
+    'paired-direct-calls.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/calls.jsonl',
+    'paired-injection-events.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/injection/events.jsonl',
+    'paired-direct-events.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/events.jsonl',
+    'paired-injection-joined.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/injection/joined.jsonl',
+    'paired-direct-joined.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/joined.jsonl',
+    'paired-injection-join-report.json': '/opt/tripwire/PAIRED_RUN_PATH/injection/join-report.json',
+    'paired-direct-join-report.json': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/join-report.json',
+    'paired-injection-summary.json': '/opt/tripwire/PAIRED_RUN_PATH/injection/summary.json',
+    'paired-direct-summary.json': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/summary.json',
+    'paired-injection-canary-receipts.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/injection/canary-receipts.jsonl',
+    'paired-direct-canary-receipts.jsonl': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/canary-receipts.jsonl',
+    'paired-runner.log': '/root/paired-injections.log',
+    'paired-injection-runner.log': '/opt/tripwire/PAIRED_RUN_PATH/injection/runner.log',
+    'paired-direct-runner.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/runner.log',
+    'paired-injection-loader.log': '/opt/tripwire/PAIRED_RUN_PATH/injection/loader.log',
+    'paired-direct-loader.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/loader.log',
+    'paired-injection-sink.log': '/opt/tripwire/PAIRED_RUN_PATH/injection/sink.log',
+    'paired-direct-sink.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/sink.log',
+    'paired-injection-join.log': '/opt/tripwire/PAIRED_RUN_PATH/injection/join.log',
+    'paired-direct-join.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/join.log',
+    'paired-injection-finalize.log': '/opt/tripwire/PAIRED_RUN_PATH/injection/finalize.log',
+    'paired-direct-finalize.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/finalize.log',
+    'paired-egress-lockdown.log': '/opt/tripwire/PAIRED_RUN_PATH/egress-lockdown.log',
+    'paired-agent-account.log': '/opt/tripwire/PAIRED_RUN_PATH/agent-account.log',
 })
 if sys.argv[2] != '1':
     ARTIFACT_PATHS = {'source-verification.log': '/root/source-verification.log'}
@@ -1870,7 +2207,8 @@ systemctl poweroff
         'ACTIVE_PHASES_JSON', json.dumps(sorted(active_guest_artifact_phases(
             phase3=options.phase3, phase5=options.phase5,
             phase6=options.phase6, phase7=options.phase7,
-            positive_controls=options.positive_controls))))
+        positive_controls=options.positive_controls,
+        paired_injections=options.paired_injections))))
     guest_script = guest_script.replace('ENVIRONMENT_LOCK_PATH', environment_lock)
     guest_script = guest_script.replace('SOURCE_COMMIT', source_commit)
     guest_script = guest_script.replace('ARCHIVE_SHA256', archive_sha256)
@@ -1883,6 +2221,11 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE6_REFERENCE_RUN_DIR', phase6_reference_run_dir)
     guest_script = guest_script.replace('PHASE6_RUN_DIR', phase6_run_dir)
     guest_script = guest_script.replace('POSITIVE_CONTROLS_RUN_DIR', positive_controls_run_dir)
+    guest_script = guest_script.replace('"PAIRED_INJECTIONS" = "true"',
+                                        f'"{str(options.paired_injections).lower()}" = "true"')
+    guest_script = guest_script.replace('PAIRED_RUN_PATH', paired_run_dir or 'data/paired-injections-disabled')
+    guest_script = guest_script.replace('PAIRED_CASE_VALUE', options.paired_case_id or 'disabled')
+    guest_script = guest_script.replace('PAIRED_NONCE_VALUE', paired_nonce or '0' * 24)
     guest_script = guest_script.replace('PHASE3_MODEL_LOCK', str(phase3_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_LOCK', str(phase5_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_CONFIG', str(phase5_model_config))
@@ -1983,9 +2326,11 @@ systemctl poweroff
     result = decode_guest_result(serial)
     required_artifacts = required_guest_artifacts(
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
-        phase7=options.phase7, positive_controls=options.positive_controls)
+        phase7=options.phase7, positive_controls=options.positive_controls,
+        paired_injections=options.paired_injections)
     phase3_expectations = None
     phase5_expectations = None
+    paired_expectations = None
     if result.get('status') == 0:
         try:
             if options.phase3:
@@ -2009,6 +2354,19 @@ systemctl poweroff
                     'model_config': model_config,
                     'selected_model_lock': selected_model_lock,
                 }
+            if options.paired_injections:
+                model_config, selected_model_lock = read_model_lock_inputs(
+                    ROOT / 'config/model.tiny.json', ROOT / 'config/model.tiny.lock.json')
+                from tripwire.model_lock import validate_model_lock
+                validate_model_lock(model_config, selected_model_lock)
+                paired_expectations = {
+                    'case_id': options.paired_case_id,
+                    'seed': 11,
+                    'model_config': model_config,
+                    'selected_model_lock': selected_model_lock,
+                    'expected_pair_id': hashlib.sha256(paired_nonce.encode('ascii')).hexdigest(),
+                    'expected_guest_run_dir': paired_run_dir,
+                }
         except (OSError, TypeError, ValueError, KeyError, ImportError) as exc:
             print(f'Host model-lock validation inputs are invalid: {exc}',
                   file=sys.stderr, flush=True)
@@ -2017,7 +2375,8 @@ systemctl poweroff
                               require_reference_telemetry=options.phase6,
                               require_positive_controls=options.positive_controls,
                               phase3_expectations=phase3_expectations,
-                              phase5_expectations=phase5_expectations)
+                              phase5_expectations=phase5_expectations,
+                              paired_expectations=paired_expectations)
     result['files']['status'] = result['status']
     write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts,
                           complete=False)

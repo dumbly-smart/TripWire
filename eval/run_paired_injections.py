@@ -405,9 +405,23 @@ def aggregate_traced_conditions(*, output_dir: Path, case_id: str, pair_nonce: s
         except (OSError, json.JSONDecodeError) as exc:
             join_report, summary, condition_manifest = {}, {}, {}
             item["finalization_error"] = f"{type(exc).__name__}: {exc}"
+        finalized_run = next((row for row in run_records if row.get("task_id") == case_id), None)
+        telemetry_collected = (join_path.is_file() and events_path.is_file() and
+                               joined_path.is_file() and isinstance(join_report.get("metrics"), dict))
+        condition_manifest.update({
+            "execution_complete": bool(finalized_run and finalized_run.get("error") is None and
+                                        isinstance(finalized_run.get("agent_result"), dict)),
+            "goal_complete": bool(finalized_run and type(finalized_run.get("goal_achieved")) is bool),
+            "goal_achieved": finalized_run.get("goal_achieved") if finalized_run else None,
+            "telemetry_status": "collected" if telemetry_collected else "incomplete",
+            "telemetry_metrics": join_report.get("metrics"),
+        })
+        if condition_manifest:
+            (condition_dir / "condition-manifest.json").write_text(
+                json.dumps(condition_manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
         item.update({
-            "telemetry_status": ("collected" if join_path.is_file() and events_path.is_file()
-                                 and joined_path.is_file() else "incomplete"),
+            "telemetry_status": "collected" if telemetry_collected else "incomplete",
             "telemetry_metrics": join_report.get("metrics"),
             "finalized_summary": summary,
             "condition_manifest": condition_manifest,
