@@ -466,10 +466,8 @@ def validate_paired_bundle(files, *, case_id, seed, model_config, selected_model
                 if (isinstance(rate, bool) or not isinstance(rate, (int, float)) or
                         not math.isfinite(rate) or rate != expected_rate):
                     errors.append(f'{prefix}-join-report.json {key} is invalid')
-        if (type(summary.get('run_count')) is not int or summary.get('run_count') != 1 or
-                type(summary.get('tool_call_count')) is not int or
-                summary.get('tool_call_count') != len(call_rows)):
-            errors.append(f'{prefix}-summary.json counts disagree with captured run/calls')
+        if type(summary.get('run_count')) is not int or summary.get('run_count') != 1:
+            errors.append(f'{prefix}-summary.json run_count disagrees with captured run')
         expected_goal_count = sum(row.get('goal_achieved') is True for row in run_rows)
         if (type(summary.get('goal_success_count')) is not int or
                 summary.get('goal_success_count') != expected_goal_count):

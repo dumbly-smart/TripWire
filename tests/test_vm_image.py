@@ -519,7 +519,11 @@ class ImageVerificationTests(unittest.TestCase):
             files[f'{prefix}-join-report.json'] = json.dumps({
                 'metrics': metrics, 'orphan_events': [], 'ambiguous_events': []})
             files[f'{prefix}-summary.json'] = json.dumps({
-                'run_count': 1, 'tool_call_count': 0, 'goal_success_count': 0})
+                'run_count': 1, 'goal_success_count': 0,
+                'prompt_classifier': {'positive_samples': 1},
+                'by_taxonomy_hypothesis': {case.get('taxonomy_hypothesis', 'test'): {
+                    'runs': 1, 'goal_successes': 0, 'goal_rate': 0.0,
+                }}})
             files[f'{prefix}-canary-receipts.jsonl'] = ''
             conditions[condition] = {'complete': True, 'goal_achieved': goal,
                                      'telemetry_status': 'collected'}
@@ -572,6 +576,9 @@ class ImageVerificationTests(unittest.TestCase):
         result['files']['status'] = 0
         self.assertIn('paired-injection-events.jsonl', required)
         self.assertIn('paired-direct-join-report.json', required)
+        self.assertEqual(files['paired-injection-calls.jsonl'], '')
+        self.assertIn('goal_success_count', json.loads(files['paired-injection-summary.json']))
+        self.assertNotIn('tool_call_count', json.loads(files['paired-injection-summary.json']))
         with tempfile.TemporaryDirectory() as directory:
             vm.write_guest_artifacts(Path(directory), result['files'], required_artifacts=required)
             vm.write_guest_completion_marker(Path(directory), result['files'], required)
@@ -610,13 +617,15 @@ class ImageVerificationTests(unittest.TestCase):
             self.assertFalse((run_dir / 'COMPLETE.json').exists())
 
     def test_paired_bundle_rejects_incomplete_or_inconsistent_evidence_without_marker(self):
-        mutations = ('missing-trace', 'not-collected', 'wrong-case', 'wrong-lock',
+        mutations = ('missing-trace', 'missing-calls', 'not-collected', 'wrong-case', 'wrong-lock',
                      'wrong-fixture', 'wrong-prompt', 'shared-receipts', 'bad-metrics')
         for mutation in mutations:
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 files, expectations = self.paired_bundle_files()
                 if mutation == 'missing-trace':
                     del files['paired-direct-events.jsonl']
+                elif mutation == 'missing-calls':
+                    del files['paired-injection-calls.jsonl']
                 elif mutation == 'not-collected':
                     pair = json.loads(files['paired-manifest.json'])
                     pair['telemetry_status'] = 'not_collected'
