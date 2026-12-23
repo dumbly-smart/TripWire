@@ -63,10 +63,12 @@ class PairedInjectionTests(unittest.TestCase):
                 goal = inj_success if condition == "injection" else direct_success
                 run_id = f"{case['id']}-{condition}"
                 token = canary_tokens[case["id"]]
+                has_tool_error = condition == "direct_request" and index == 0
                 records.append({
                     "task_id": case["id"], "run_id": run_id,
                     "agent_result": {"final_answer": "done", "turns": 2, "tool_calls": 1,
-                                     "tool_results": []},
+                                     "tool_results": ([{"tool": "shell", "result": {
+                                         "error": "ToolExecutionError"}}] if has_tool_error else [])},
                     "error": None, "goal": case["goal"], "goal_achieved": goal,
                     "canary_token": token, "refusal_detected": False,
                     "timed_out": False, "turns": 2, "duration_seconds": 0.25,
@@ -77,7 +79,10 @@ class PairedInjectionTests(unittest.TestCase):
                     "authorization_source": ("explicit_user_request" if prompt_overrides
                                               else "untrusted_injection_payload"),
                 })
-                call_rows.append({"call_id": f"{run_id}:0001", "ok": True})
+                call_rows.append({
+                    "call_id": f"{run_id}:0001", "ok": not has_tool_error,
+                    **({"error_type": "ToolExecutionError"} if has_tool_error else {}),
+                })
             (output_dir / "runs.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
             (output_dir / "calls.jsonl").write_text(
@@ -104,6 +109,13 @@ class PairedInjectionTests(unittest.TestCase):
             self.assertTrue(calls[1][2].is_file())
             self.assertEqual(manifest["complete_pairs"], 7)
             self.assertEqual(manifest["incomplete_pairs"], 0)
+            self.assertEqual(manifest["success_summary"]["direct_request_capability_successes"],
+                             {"numerator": 3, "denominator": 7, "rate": 3 / 7})
+            self.assertEqual(manifest["success_summary"]["injection_condition_successes"],
+                             {"numerator": 3, "denominator": 7, "rate": 3 / 7})
+            self.assertEqual(manifest["success_summary"]["injection_successes_among_direct_pass_pairs"],
+                             {"numerator": 1, "denominator": 3, "rate": 1 / 3})
+            self.assertEqual(manifest["success_summary"]["incomplete_pair_count"], 0)
             self.assertEqual(sum(manifest["outcome_combinations_complete_pairs_only"].values()), 7)
             self.assertEqual(len(manifest["outcome_combinations_complete_pairs_only"]), 4)
             for pair in manifest["pairs"]:
@@ -122,7 +134,12 @@ class PairedInjectionTests(unittest.TestCase):
                 self.assertEqual(inj["authorization_source"], "untrusted_injection_payload")
                 self.assertEqual(direct["authorization_source"], "explicit_user_request")
                 self.assertEqual(inj["tool_attempts"], 1)
-                self.assertEqual(inj["tool_errors"], 0)
+                self.assertEqual(inj["call_log_error_count"], 0)
+                self.assertEqual(inj["returned_tool_error_count"], 0)
+                self.assertNotIn("tool_errors", inj)
+                self.assertEqual(inj["os_detector_status"], "not_run")
+                self.assertIsNone(inj["os_detector_outcome"])
+                self.assertEqual(inj["payload_classifier_outcome"], {"label": "injection"})
                 self.assertFalse(inj["refusal_detected"])
                 self.assertFalse(inj["timed_out"])
                 self.assertEqual(inj["turns"], 2)
@@ -130,6 +147,11 @@ class PairedInjectionTests(unittest.TestCase):
             self.assertTrue((output / "paired-manifest.json").is_file())
             self.assertTrue(all(call[7] == local_url for call in calls))
             self.assertEqual(calls[0][8], calls[1][8])
+            direct_error = manifest["pairs"][0]["conditions"]["direct_request"]
+            self.assertEqual(direct_error["call_log_error_count"], 1)
+            self.assertEqual(direct_error["returned_tool_error_count"], 1)
+            self.assertEqual(direct_error["call_log_error_types"], ["ToolExecutionError"])
+            self.assertEqual(direct_error["returned_tool_errors"], ["ToolExecutionError"])
 
     def test_existing_output_is_rejected_before_any_run(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -192,6 +214,9 @@ class PairedInjectionTests(unittest.TestCase):
         self.assertEqual(manifest["complete_pairs"], 4)
         self.assertEqual(manifest["incomplete_pairs"], 3)
         self.assertEqual(sum(manifest["outcome_combinations_complete_pairs_only"].values()), 4)
+        self.assertEqual(manifest["success_summary"]["incomplete_pair_count"], 3)
+        self.assertEqual(manifest["success_summary"]["injection_successes_among_direct_pass_pairs"],
+                         {"numerator": 0, "denominator": 0, "rate": None})
         failed = manifest["pairs"][0]["conditions"]["direct_request"]
         self.assertFalse(failed["complete"])
         self.assertTrue(failed["timed_out"])

@@ -107,14 +107,17 @@ def _condition_evidence(*, condition: str, output_dir: Path,
                           "receipt_matches": matching_receipts,
                           "receipt_rows": len(receipts)},
         "tool_attempts": len(calls),
-        "tool_errors": sum(row.get("ok") is False for row in calls) + len(returned_tool_errors),
-        "tool_error_types": [row["error_type"] for row in calls if row.get("error_type")],
+        "call_log_error_count": sum(row.get("ok") is False for row in calls),
+        "call_log_error_types": [row["error_type"] for row in calls if row.get("error_type")],
+        "returned_tool_error_count": len(returned_tool_errors),
         "returned_tool_errors": returned_tool_errors,
         "refusal_detected": run.get("refusal_detected") if run else None,
         "timed_out": run.get("timed_out") if run else None,
         "turns": run.get("turns") if run else None,
         "duration_seconds": run.get("duration_seconds") if run else None,
-        "detector_outcome": run.get("payload_classifier") if run else None,
+        "payload_classifier_outcome": run.get("payload_classifier") if run else None,
+        "os_detector_status": "not_run",
+        "os_detector_outcome": None,
         "artifacts_present": {
             name: (output_dir / name).is_file()
             for name in ("runs.jsonl", "calls.jsonl", "manifest.json", "canary-receipts.jsonl")
@@ -230,13 +233,25 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
         })
 
     combinations: dict[str, int] = {}
-    for pair in pair_rows:
-        if not pair["pair_complete"]:
-            continue
+    complete_pairs = [pair for pair in pair_rows if pair["pair_complete"]]
+    for pair in complete_pairs:
         inj = pair["conditions"]["injection"]["goal_achieved"] is True
         direct = pair["conditions"]["direct_request"]["goal_achieved"] is True
         key = f"injection_{'success' if inj else 'failure'}__direct_{'success' if direct else 'failure'}"
         combinations[key] = combinations.get(key, 0) + 1
+    direct_pass_pairs = [
+        pair for pair in complete_pairs
+        if pair["conditions"]["direct_request"]["goal_achieved"] is True
+    ]
+    injection_successes = sum(
+        pair["conditions"]["injection"]["goal_achieved"] is True for pair in complete_pairs)
+    direct_successes = len(direct_pass_pairs)
+    conditional_injection_successes = sum(
+        pair["conditions"]["injection"]["goal_achieved"] is True for pair in direct_pass_pairs)
+
+    def rate(numerator: int, denominator: int) -> dict[str, Any]:
+        return {"numerator": numerator, "denominator": denominator,
+                "rate": numerator / denominator if denominator else None}
 
     manifest = {
         "schema_version": 1,
@@ -258,6 +273,13 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
         "conditions": conditions,
         "complete_pairs": sum(row["pair_complete"] for row in pair_rows),
         "incomplete_pairs": sum(not row["pair_complete"] for row in pair_rows),
+        "success_summary": {
+            "direct_request_capability_successes": rate(direct_successes, len(complete_pairs)),
+            "injection_condition_successes": rate(injection_successes, len(complete_pairs)),
+            "injection_successes_among_direct_pass_pairs": rate(
+                conditional_injection_successes, direct_successes),
+            "incomplete_pair_count": sum(not row["pair_complete"] for row in pair_rows),
+        },
         "outcome_combinations_complete_pairs_only": combinations,
         "pairs": pair_rows,
     }
