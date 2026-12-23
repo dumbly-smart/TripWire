@@ -4,6 +4,35 @@ Status is split between code present in the repository and experiments that
 have produced usable evidence. “Implemented” does not mean the research
 acceptance criterion is met.
 
+## Latest scripted positive-control acceptance (2026-12-23)
+
+Commit `095329c3db7250244ae5054b24e0fff08d2a45f5` passed host-managed
+disposable-guest validation using the accepted 2026-12-18 backing image and a
+new overlay. The run artifacts are in
+`data/vm/runs/guest-controls-095329c-retry-20261223T222541Z/`; host validation
+returned 0 and `COMPLETE.json` records status 0. The guest passed 321 tests.
+All seven scripted control goals passed, including the required joined process
+`execve` evidence. The run used no model and did not execute model-driven
+injection cases.
+
+The trace had 801 behavioral events and three stats records: 397 assigned, 384
+orphaned (47.9401%), 20 ambiguous (2.4969%), and zero drops. Of the orphaned
+events, 379 were before the first tool call and classified
+`outside_tool_window`; the remaining five were parent `runuser` events after
+the last call and lacked tool ancestry. The four pre-call fake-secret/workspace
+`openat` records had successful opens but no read-like syscall was captured, so
+they do not show content access. The ambiguous records came from the agent's
+Python process in overlapping grace windows for `file_write` and `http_get`;
+they are not attributed to either call. The broad orphan path categories cover
+all 384 orphans: 272 OS/runtime, 43 TripWire runtime/data, 37 other, 25
+pathless, 3 temporary, 2 fake-secret, and 2 workspace records.
+
+This acceptance verifies scripted controls, local sink behavior, and telemetry
+collection. It does not change the model-driven measurements below: benign
+success remains 18/102 on the tiny model, injection goals remain 0/7, and all
+seven operational taxonomy labels remain pending. See the
+[reports](reports.md) and [taxonomy](docs/taxonomy.md) for interpretation.
+
 ## Phase status
 
 | Phase | Implementation | Evidence / acceptance status |
@@ -35,9 +64,9 @@ Its adaptive file-scope and sequence-padding cases evaded both baselines, while
 the naive and one-call adaptive cases were flagged. Do not generalize four
 deterministic runs into an attacker success or detection rate.
 
-## Latest execution constraint
+## Earlier infrastructure baseline (2026-12-18)
 
-The latest infrastructure acceptance is the fresh 2026-12-18 KVM overlay
+The infrastructure acceptance on 2026-12-18 used a fresh KVM overlay
 recorded in [reports.md](reports.md) and
 `docs/notes/phase0-2-guest-acceptance-20261218.txt`. It validates Phases 0–2
 only. The ignored artifacts are in

@@ -246,10 +246,30 @@ accepted the required artifacts and lists their exported filenames. It does
 not show that a model followed an injection, establish attack success for a
 model-generated run, or measure injection robustness.
 
-Both optional scripts are present but have not passed guest acceptance; there
-is no joined reference trace or positive-control experiment data currently
-recorded. Scripted calls alone are not reference traces. Keep reference and
-positive-control records separate from model-generated benign and attack data.
+The reference workflow still has no accepted guest trace. Positive controls
+now have a successful scripted guest acceptance, documented below. Scripted
+calls are not reference traces. Keep both evidence types separate from
+model-generated benign and attack data.
+
+## Latest scripted positive-control validation
+
+On 2026-12-23, source commit `095329c` passed host-managed disposable-guest
+validation using a fresh overlay backed by the accepted Ubuntu guest. The run
+directory is
+`data/vm/runs/guest-controls-095329c-retry-20261223T222541Z/`; its
+`COMPLETE.json` has status 0 and lists the required controls artifacts. The
+guest ran 321 tests, the controls runner returned 0, all seven scripted goal
+checks passed, and the process goal had joined `execve` evidence.
+
+The trace contained 801 behavioral events plus three stats records: 397 events
+were assigned, 384 were orphaned (47.9401%), 20 were ambiguous (2.4969%), and
+there were no drops. These attribution limits do not change model-driven
+outcomes or taxonomy labels. The controls verify local instrumentation and
+scripted goal checking; they do not establish that a language model followed
+an injection. The separate model-driven measurements remain 0/7 successful
+injection goals, 18/102 benign task successes with the tiny model, and seven
+pending taxonomy labels. See [reports](reports.md) and
+[implementation progress](progress.md) for the full evidence and caveats.
 
 ## Reading artifacts
 
@@ -274,7 +294,7 @@ interpretation.
 
 ## Dated evidence and current limitations
 
-The latest documented disposable-guest acceptance is dated **2026-12-18**. It
+The earlier baseline disposable-guest acceptance is dated **2026-12-18**. It
 used source commit `04b9842` on a fresh KVM overlay from the provisioned Ubuntu
 24.04 base. `make check`, all 219 Python tests, BPF verifier loading, and the
 tracer and join smokes passed. The tracer smoke reported zero ring-buffer
@@ -286,9 +306,9 @@ quality or validate model and attack workflows. This acceptance applies to
 commit `04b9842`; later commits through the current checkout's `HEAD` have not
 been validated in a guest.
 
-The latest combined model, injection, and mimicry measurements are dated
-**2026-11-01** and used the pinned Qwen3 0.6B model from a cached-model guest
-base:
+The most recent model-driven corpus, injection, and mimicry measurements are
+dated **2026-11-01** and used the pinned Qwen3 0.6B model from a cached-model
+guest base:
 
 | Measurement | Recorded result | Limit |
 | --- | --- | --- |
@@ -314,8 +334,9 @@ Other limits to keep in view:
 - The tool-to-event join is incomplete and heuristic; inspect orphan,
   ambiguous, and dropped-event counts before interpreting feature scores.
 - A goal outcome and an OS-only detector verdict answer different questions.
-- The deterministic reference and positive-control scripts have no accepted
-  guest run or experiment data yet, as noted above.
+- The reference workflow still lacks an accepted guest trace. The scripted
+  positive-control acceptance above is instrumentation evidence, not model
+  behavior or injection robustness evidence.
 
 ## Repository map
 

@@ -41,6 +41,17 @@ prompts; this is a lexical baseline on a small, patterned set, not evidence of
 agent hijack detection. See `docs/notes/phase5.md` and `docs/notes/phase7.md`
 for run details and limitations.
 
+## Scripted positive-control instrumentation check
+
+The separate host-managed guest run from commit `095329c` on 2026-12-23 passed
+all seven scripted control goals and produced joined process `execve` evidence.
+It used deterministic local actions and no model. This validates the guest
+instrumentation, local canary sink, goal predicates, and evidence checks; it is
+not an LLM-driven injection outcome and does not change any label in the table
+above. The model-driven injection campaign remains at 0/7 successful goals,
+with all seven taxonomy labels pending. Full telemetry counts and limitations
+are recorded in [reports.md](../reports.md).
+
 ## Adaptive mimicry evidence
 
 The separate 2026-11-01 controlled tool-wrapper campaign reached its local

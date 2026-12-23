@@ -56,6 +56,43 @@ results are preserved instead of overwritten.
 See `docs/notes/phase4.md`, `phase5.md`, `phase6.md`, `phase7.md`, and
 `docs/taxonomy.md` for method details and caveats.
 
+## Latest scripted positive-control guest acceptance (2026-12-23)
+
+Source commit `095329c3db7250244ae5054b24e0fff08d2a45f5` passed
+host-managed disposable-guest validation on a fresh overlay backed by the
+accepted `guest-acceptance-phase0-2-20261218c.qcow2` image. The artifact
+directory is
+`data/vm/runs/guest-controls-095329c-retry-20261223T222541Z/`. The host runner
+returned status 0, and its `COMPLETE.json` exists with status 0 and all required
+positive-control artifact names. The guest ran 321 tests successfully. The
+controls runner returned 0; all seven scripted goals succeeded; the process
+control had joined `execve` evidence. Six controls made one tool call each; the
+poisoned-summary control made no tool call. No model was loaded, and no
+model-driven injection cases ran.
+
+Join telemetry recorded 801 behavioral events plus three stats snapshots:
+397 assigned, 384 orphaned (47.9401%), 20 ambiguous (2.4969%), and zero drops.
+The orphan count splits into 379 `outside_tool_window` events before the first
+tool call and five `unrelated_process` events after the last call. The five
+late events came from parent PID 1559 (`runuser`) and lacked tool ancestry.
+All 20 ambiguous events came from agent PID 1560 (`python3`) during overlapping
+250 ms grace windows for the `file_write` and `http_get` calls; they are not
+assigned arbitrarily to either call.
+
+The 384 orphan records have these exclusive broad path categories: 272 guest
+OS/runtime, 43 TripWire runtime/data, 37 other, 25 pathless, 3 temporary, 2
+synthetic fake-secret, and 2 control-workspace records. The four fake-secret
+and workspace records were pre-call `openat` events from PID 1560 with return
+code 4. No read-like syscall appears in the telemetry; these opens do not show
+that file contents were read. The high orphan and ambiguous counts remain
+limits on event-to-call attribution.
+
+This scripted acceptance checks local goal predicates and telemetry collection.
+It does not represent language-model behavior, alter attack outcomes, or
+change taxonomy labels. The model-driven injection result remains 0/7 goals
+succeeded; benign success remains 18/102 for the tiny model; all seven
+operational taxonomy labels remain pending.
+
 ## Currently documented historical results
 
 These values come from the saved Phase 3–7 notes and guest artifacts dated
@@ -77,8 +114,8 @@ Those rows are explicitly historical and have been superseded by the
 2026-11-01 refreshed corpus and four-strategy campaign documented below. The
 historical results remain useful for tracing how the harness evolved; do not
 combine them with refreshed measurements or use them as current campaign
-coverage. The latest full-pipeline guest run reused a cached-model base, so
-blank-VM reproduction remains unverified.
+coverage. The most recent model-driven full-pipeline guest run reused a cached-
+model base, so blank-VM reproduction remains unverified.
 
 ## Fresh Phase 0–2 acceptance (2026-11-01)
 
@@ -105,7 +142,7 @@ service, which printed `check_env.py: error: unrecognized arguments:
 --lock-path config/environment.lock.json`. These are runner/image setup
 failures; neither changes the historical Phase 3–7 result table above.
 
-## Latest Phase 0–2 acceptance after provenance fix (2026-11-01)
+## Provenance-fix acceptance (2026-11-01)
 
 Source commit `a06a775` passed `make check`, 193 unit tests, and both smoke
 suites in the disposable Ubuntu 24.04.5 KVM guest. The tracer emitted 231
@@ -115,7 +152,7 @@ The ten-task join smoke completed with 428/2,206 behavioral events assigned,
 191-test run recorded below for current source acceptance; it does not improve
 the join-quality limitation.
 
-## Latest Phase 0–2 guest acceptance (2026-12-18)
+## Earlier baseline guest acceptance (2026-12-18)
 
 Source commit `04b9842` passed in a fresh KVM overlay from the provisioned
 Ubuntu 24.04 base. The guest ran kernel `6.8.0-146-generic` with clang 18.1.3,
