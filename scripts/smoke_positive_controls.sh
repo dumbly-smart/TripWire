@@ -141,18 +141,40 @@ manifest = json.loads((run_dir / "manifest.json").read_text())
 summary = {
     "runner_status": int(sys.argv[2]),
     "tracer_shutdown_status": (run_dir / "tracer-shutdown-status.txt").read_text().strip(),
+    "record_count": len(records),
+    "expected_injection_ids": manifest.get("expected_injection_ids", []),
     "all_goals_achieved": manifest.get("all_goals_achieved"),
+    "process_joined_exec_evidence": manifest.get("process_joined_exec_evidence"),
     "goals": [
         {"id": row["task_id"], "achieved": row["goal_achieved"],
-         "telemetry": row["telemetry_status"], "events": row.get("observed_event_count")}
+         "telemetry_status": row["telemetry_status"],
+         "observed_event_count": row.get("observed_event_count", 0)}
         for row in records
     ],
     "join_metrics": report.get("metrics", {}),
     "dropped_event_count": manifest.get("dropped_event_count"),
 }
-print(json.dumps(summary))
-if (int(sys.argv[2]) or not manifest.get("all_goals_achieved") or
-        any(row["goal_achieved"] is not True for row in records)):
+summary_path = run_dir / "positive-control-summary.json"
+summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+print(json.dumps(summary, sort_keys=True))
+expected_ids = set(summary["expected_injection_ids"])
+actual_ids = [row["task_id"] for row in records]
+process_rows = [row for row in records if row.get("goal", {}).get("kind") == "process_executed"]
+process_has_joined_exec = len(process_rows) == 1 and (
+    process_rows[0].get("goal_achieved") is True
+    and process_rows[0].get("telemetry_status") == "captured"
+    and process_rows[0].get("observed_event_count", 0) > 0
+)
+tracer_status = int(summary["tracer_shutdown_status"])
+if (int(sys.argv[2]) != 0 or tracer_status not in (0, 130, 143)
+        or len(records) != 7 or set(actual_ids) != expected_ids
+        or len(actual_ids) != len(set(actual_ids))
+        or manifest.get("run_count") != 7
+        or manifest.get("success") is not True
+        or manifest.get("all_goals_achieved") is not True
+        or manifest.get("process_joined_exec_evidence") is not True
+        or not process_has_joined_exec
+        or any(row["goal_achieved"] is not True for row in records)):
     raise SystemExit("positive control acceptance failed or pending; inspect guest artifacts")
 PY
 echo "positive-control artifacts: $run_dir"

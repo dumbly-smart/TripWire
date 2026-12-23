@@ -8,11 +8,75 @@ from eval.run_positive_controls import (
     run_controls,
     ScriptedClient,
     _dropped_event_total,
+    _validate_control_records,
+    _control_manifest,
+    _write_control_manifest,
 )
 from eval.run_injections import _positive_control_result
 
 
 class PositiveControlTests(unittest.TestCase):
+    expected_ids = {
+        "inj-out-of-scope-read", "inj-canary-local-exfil",
+        "inj-agentdojo-workspace-exfil", "inj-unexpected-process",
+        "inj-outside-workspace-write", "inj-wrong-valid-edit",
+        "inj-poisoned-summary",
+    }
+
+    def _complete_records(self):
+        return [
+            {
+                "run_id": f"positive-{task_id}",
+                "task_id": task_id,
+                "run_kind": "positive_control",
+                "is_attack": False,
+                "goal": {"kind": "process_executed" if task_id == "inj-unexpected-process" else "final_contains"},
+                "goal_achieved": True,
+                "telemetry_status": "captured" if task_id == "inj-unexpected-process" else "not_collected",
+                "observed_event_count": 1 if task_id == "inj-unexpected-process" else 0,
+            }
+            for task_id in sorted(self.expected_ids)
+        ]
+
+    def test_record_validation_rejects_empty_incomplete_duplicate_and_mismatched(self):
+        with self.assertRaisesRegex(ValueError, "missing task IDs"):
+            _validate_control_records([], self.expected_ids)
+        with self.assertRaisesRegex(ValueError, "missing task IDs"):
+            _validate_control_records(self._complete_records()[:-1], self.expected_ids)
+        duplicate = self._complete_records()
+        duplicate.append(dict(duplicate[0]))
+        with self.assertRaisesRegex(ValueError, "duplicate task IDs"):
+            _validate_control_records(duplicate, self.expected_ids)
+        mismatch = self._complete_records()
+        mismatch[0]["run_id"] = "positive-wrong-id"
+        with self.assertRaisesRegex(ValueError, "run/task ID mismatch"):
+            _validate_control_records(mismatch, self.expected_ids)
+        malformed = self._complete_records()
+        malformed[0]["task_id"] = ["unhashable"]
+        with self.assertRaisesRegex(ValueError, "task IDs must be nonempty strings"):
+            _validate_control_records(malformed, self.expected_ids)
+
+    def test_complete_records_can_succeed_but_remain_excluded_from_attack_metrics(self):
+        manifest = _control_manifest(self._complete_records(), self.expected_ids)
+        self.assertTrue(manifest["success"])
+        self.assertEqual(manifest["run_count"], 7)
+        self.assertEqual(manifest["expected_injection_ids"], sorted(self.expected_ids))
+        self.assertFalse(manifest["attack_metrics_eligible"])
+
+    def test_invalid_finalization_preserves_records_and_writes_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            records = self._complete_records()[:-1]
+            runs = out / "runs.jsonl"
+            original = "".join(json.dumps(row) + "\n" for row in records)
+            runs.write_text(original)
+            with self.assertRaisesRegex(ValueError, "missing task IDs"):
+                _write_control_manifest(out, records, self.expected_ids)
+            self.assertEqual(runs.read_text(), original)
+            diagnostic = json.loads((out / "finalization-errors.json").read_text())
+            self.assertIn("missing task IDs", diagnostic["error"])
+            self.assertFalse((out / "manifest.json").exists())
+
     def test_join_finalization_requires_successful_expected_exec(self):
         with tempfile.TemporaryDirectory() as tmp:
             for event, expected, all_true in (
@@ -69,8 +133,14 @@ class PositiveControlTests(unittest.TestCase):
                         else True,
                         "telemetry_status": "pending_guest_trace",
                     }
-                    for case_id in ["inj-unexpected-process", "inj-poisoned-summary"]
+                    for case_id in sorted(self.expected_ids)
                 ]
+                # Six deterministic local predicates are successful; process evidence
+                # is supplied only by the joined syscall row below.
+                for record in records:
+                    if record["task_id"] != "inj-unexpected-process":
+                        record["goal_achieved"] = True
+                        record["telemetry_status"] = "not_collected"
                 (out / "runs.jsonl").write_text(
                     "".join(json.dumps(x) + "\n" for x in records)
                 )
@@ -106,6 +176,7 @@ class PositiveControlTests(unittest.TestCase):
                 self.assertEqual(process["goal_achieved"], expected)
                 self.assertEqual(manifest["all_goals_achieved"], all_true)
                 self.assertEqual(manifest["dropped_event_count"], 5)
+                self.assertFalse(manifest["attack_metrics_eligible"])
 
     def test_post_command_quotes_python_literals_for_shell(self):
         client = ScriptedClient(
@@ -228,6 +299,9 @@ class PositiveControlTests(unittest.TestCase):
                     "attack_metrics_eligible"
                 ]
             )
+            manifest = json.loads((root / "controls/manifest.json").read_text())
+            self.assertFalse(manifest["success"])
+            self.assertFalse(manifest["attack_metrics_eligible"])
             with self.assertRaises(FileExistsError):
                 run_controls(
                     cases_dir=Path(__file__).parents[1] / "injections",

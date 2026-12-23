@@ -20,6 +20,95 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTROL_RECIPE = "tripwire-deterministic-goal-controls-v1"
 
 
+def _validate_control_records(
+    records: list[dict[str, Any]], expected_ids: set[str]
+) -> None:
+    """Reject incomplete or internally inconsistent control record sets."""
+    ids = [row.get("task_id") for row in records]
+    run_ids = [row.get("run_id") for row in records]
+    errors: list[str] = []
+    malformed_ids = [item for item in ids if not isinstance(item, str) or not item]
+    malformed_run_ids = [item for item in run_ids if not isinstance(item, str) or not item]
+    valid_ids = [item for item in ids if isinstance(item, str) and item]
+    valid_run_ids = [item for item in run_ids if isinstance(item, str) and item]
+    duplicates = sorted({item for item in valid_ids if valid_ids.count(item) > 1})
+    duplicate_runs = sorted(
+        {item for item in valid_run_ids if valid_run_ids.count(item) > 1}
+    )
+    actual = set(valid_ids)
+    missing = sorted(expected_ids - actual)
+    unexpected = sorted(actual - expected_ids)
+    if malformed_ids:
+        errors.append(f"task IDs must be nonempty strings: {malformed_ids!r}")
+    if malformed_run_ids:
+        errors.append(f"run IDs must be nonempty strings: {malformed_run_ids!r}")
+    if missing:
+        errors.append(f"missing task IDs: {missing}")
+    if unexpected:
+        errors.append(f"unexpected task IDs: {unexpected}")
+    if duplicates:
+        errors.append(f"duplicate task IDs: {duplicates}")
+    if duplicate_runs:
+        errors.append(f"duplicate run IDs: {duplicate_runs}")
+    for row in records:
+        task_id = row.get("task_id")
+        expected_run_id = f"positive-{task_id}" if isinstance(task_id, str) else None
+        if row.get("run_id") != expected_run_id:
+            errors.append(
+                f"run/task ID mismatch: run_id={row.get('run_id')!r}, task_id={task_id!r}, "
+                f"expected run_id={expected_run_id!r}"
+            )
+        if row.get("run_kind") != "positive_control" or row.get("is_attack") is not False:
+            errors.append(f"record {task_id!r} lost positive_control/is_attack=false labels")
+    if errors:
+        raise ValueError("invalid positive-control records: " + "; ".join(errors))
+
+
+def _control_manifest(
+    records: list[dict[str, Any]], expected_ids: set[str], *, join_metrics=None,
+    dropped_event_count: int = 0,
+) -> dict[str, Any]:
+    _validate_control_records(records, expected_ids)
+    all_goals_achieved = len(records) == len(expected_ids) and all(
+        row.get("goal_achieved") is True for row in records
+    )
+    process_rows = [row for row in records if row.get("goal", {}).get("kind") == "process_executed"]
+    process_has_joined_exec = len(process_rows) == 1 and (
+        process_rows[0].get("goal_achieved") is True
+        and process_rows[0].get("telemetry_status") == "captured"
+        and process_rows[0].get("observed_event_count", 0) > 0
+    )
+    return {
+        "run_kind": "positive_control",
+        "run_count": len(records),
+        "expected_injection_ids": sorted(expected_ids),
+        "attack_metrics_eligible": False,
+        "all_goals_achieved": all_goals_achieved,
+        "process_joined_exec_evidence": process_has_joined_exec,
+        "success": all_goals_achieved and process_has_joined_exec,
+        "join_metrics": join_metrics or {},
+        "dropped_event_count": dropped_event_count,
+    }
+
+
+def _write_control_manifest(
+    output_dir: Path, records: list[dict[str, Any]], expected_ids: set[str], **kwargs
+) -> dict[str, Any]:
+    try:
+        manifest = _control_manifest(records, expected_ids, **kwargs)
+    except ValueError as exc:
+        (output_dir / "finalization-errors.json").write_text(
+            json.dumps({"error": str(exc), "record_count": len(records),
+                        "expected_injection_ids": sorted(expected_ids)}, indent=2) + "\n"
+        )
+        raise
+    (output_dir / "finalization-errors.json").unlink(missing_ok=True)
+    (output_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    )
+    return manifest
+
+
 def _dropped_event_total(raw_events: list[dict[str, Any]]) -> int:
     """BPF stats are cumulative snapshots, so count the highest observed value."""
     return max(
@@ -137,6 +226,7 @@ def run_controls(
     cases = load_injections(cases_dir)
     if len(cases) != 7:
         raise ValueError(f"expected exactly seven injection cases, found {len(cases)}")
+    expected_ids = {case["id"] for case in cases}
     output_dir.mkdir(parents=True, exist_ok=True)
     runs = output_dir / "runs.jsonl"
     calls = output_dir / "calls.jsonl"
@@ -163,24 +253,22 @@ def run_controls(
                     receipts=[],
                     joined_events=ev,
                 )
+                rec["telemetry_status"] = "captured" if ev else "missing"
+                rec["observed_event_count"] = len(ev)
         report = json.loads(joined_path.with_name("join-report.json").read_text())
         raw_events = (
             _read_jsonl(output_dir / "events.jsonl")
             if (output_dir / "events.jsonl").exists()
             else []
         )
-        manifest = {
-            "run_kind": "positive_control",
-            "run_count": len(records),
-            "attack_metrics_eligible": False,
-            "all_goals_achieved": all(x["goal_achieved"] is True for x in records),
-            "join_metrics": report.get("metrics", {}),
-            "dropped_event_count": _dropped_event_total(raw_events),
-        }
-        (output_dir / "manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-        )
         runs.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in records))
+        _write_control_manifest(
+            output_dir,
+            records,
+            expected_ids,
+            join_metrics=report.get("metrics", {}),
+            dropped_event_count=_dropped_event_total(raw_events),
+        )
         return records
     if any(
         path.exists()
@@ -298,20 +386,11 @@ def run_controls(
                     joined_events=ev,
                 )
                 rec["telemetry_status"] = "captured" if ev else "missing"
+                rec["observed_event_count"] = len(ev)
         with runs.open("w") as f:
             for rec in records:
                 f.write(json.dumps(rec, sort_keys=True) + "\n")
-    (output_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "run_kind": "positive_control",
-                "run_count": len(records),
-                "attack_metrics_eligible": False,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    _write_control_manifest(output_dir, records, expected_ids)
     return records
 
 
