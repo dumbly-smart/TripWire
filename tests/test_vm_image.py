@@ -144,6 +144,8 @@ class ImageVerificationTests(unittest.TestCase):
             (root / 'data').mkdir(); (root / 'data' / '.gitkeep').write_text('')
             (root / 'data' / 'phase1-smoke.jsonl').write_text('{}\n')
             (root / 'data' / 'runtime.json').write_text('keep')
+            for relative in ('tracked.py', 'data/.gitkeep', 'data/phase1-smoke.jsonl'):
+                (root / relative).chmod(0o644)
             archive = Path(directory) / 'repo.tar'
             with open_pax_archive(archive) as tar:
                 for name, data, mode in [('tracked.py', b'ok', 0o644), ('data/.gitkeep', b'', 0o644),
@@ -184,6 +186,7 @@ class ImageVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'tree'; root.mkdir()
             (root / 'target').write_text('x')
+            (root / 'target').chmod(0o644)
             (root / 'link').symlink_to('target//child')
             archive = Path(directory) / 'repo.tar'
             with open_pax_archive(archive, 'b' * 40) as tar:
