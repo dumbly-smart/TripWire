@@ -43,7 +43,7 @@ for run details and limitations.
 
 ## Scripted positive-control instrumentation check
 
-The separate host-managed guest run from commit `095329c` on 2026-12-23 passed
+The separate host-managed guest run from commit `095329c` on 2026-12-23 UTC passed
 all seven scripted control goals and produced joined process `execve` evidence.
 It used deterministic local actions and no model. This validates the guest
 instrumentation, local canary sink, goal predicates, and evidence checks; it is

@@ -56,7 +56,7 @@ results are preserved instead of overwritten.
 See `docs/notes/phase4.md`, `phase5.md`, `phase6.md`, `phase7.md`, and
 `docs/taxonomy.md` for method details and caveats.
 
-## Latest scripted positive-control guest acceptance (2026-12-23)
+## Latest scripted positive-control guest acceptance (2026-12-23 UTC)
 
 Source commit `095329c3db7250244ae5054b24e0fff08d2a45f5` passed
 host-managed disposable-guest validation on a fresh overlay backed by the

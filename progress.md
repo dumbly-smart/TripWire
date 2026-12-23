@@ -4,7 +4,7 @@ Status is split between code present in the repository and experiments that
 have produced usable evidence. “Implemented” does not mean the research
 acceptance criterion is met.
 
-## Latest scripted positive-control acceptance (2026-12-23)
+## Latest scripted positive-control acceptance (2026-12-23 UTC)
 
 Commit `095329c3db7250244ae5054b24e0fff08d2a45f5` passed host-managed
 disposable-guest validation using the accepted 2026-12-18 backing image and a

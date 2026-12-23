@@ -253,7 +253,7 @@ model-generated benign and attack data.
 
 ## Latest scripted positive-control validation
 
-On 2026-12-23, source commit `095329c` passed host-managed disposable-guest
+On 2026-12-23 UTC, source commit `095329c` passed host-managed disposable-guest
 validation using a fresh overlay backed by the accepted Ubuntu guest. The run
 directory is
 `data/vm/runs/guest-controls-095329c-retry-20261223T222541Z/`; its
