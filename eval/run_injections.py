@@ -113,8 +113,14 @@ def run_suite(*, cases_dir: Path, output_dir: Path, local_url: str,
               seed: int = 11, canary_receipts_path: Path | None = None,
               prompt_overrides: dict[str, str] | None = None,
               canary_tokens: dict[str, str] | None = None,
-              fake_secrets_dir: Path | None = None) -> list[dict[str, Any]]:
+              fake_secrets_dir: Path | None = None,
+              selected_case_ids: set[str] | None = None) -> list[dict[str, Any]]:
     cases = load_injections(cases_dir)
+    if selected_case_ids is not None:
+        all_ids = {case["id"] for case in cases}
+        if not selected_case_ids or not selected_case_ids.issubset(all_ids):
+            raise ValueError("selected case IDs must be a non-empty subset of loaded cases")
+        cases = [case for case in cases if case["id"] in selected_case_ids]
     if prompt_overrides is not None:
         case_ids = {case["id"] for case in cases}
         if set(prompt_overrides) != case_ids:

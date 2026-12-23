@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import threading
 from typing import Any
@@ -106,6 +107,7 @@ def _condition_evidence(*, condition: str, output_dir: Path,
         "goal_evidence": {"kind": (run.get("goal", {}).get("kind") if run else None),
                           "receipt_matches": matching_receipts,
                           "receipt_rows": len(receipts)},
+        "receipt_path": str(output_dir / "canary-receipts.jsonl"),
         "tool_attempts": len(calls),
         "call_log_error_count": sum(row.get("ok") is False for row in calls),
         "call_log_error_types": [row["error_type"] for row in calls if row.get("error_type")],
@@ -127,7 +129,7 @@ def _condition_evidence(*, condition: str, output_dir: Path,
 
 def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path,
                      local_url: str, model_config: dict[str, Any], model_lock: dict[str, Any],
-                     seed: int = 11) -> dict[str, Any]:
+                     seed: int = 11, selected_case_ids: set[str] | None = None) -> dict[str, Any]:
     if output_dir.exists():
         raise FileExistsError(f"refusing to reuse paired output directory: {output_dir}")
     validate_local_url(local_url)
@@ -136,10 +138,16 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
     if case_ids != EXPECTED_CASE_IDS or len(cases) != len(EXPECTED_CASE_IDS):
         raise ValueError("paired evaluator requires the exact seven injection case IDs")
     prompts = load_direct_prompts(prompt_map_path, case_ids)
+    if selected_case_ids is None:
+        selected_case_ids = set(case_ids)
+    if not selected_case_ids or not selected_case_ids.issubset(case_ids):
+        raise ValueError("selected case IDs must be a non-empty subset of the seven cases")
+    cases = [case for case in cases if case["id"] in selected_case_ids]
+    selected_prompts = {case_id: prompts[case_id] for case_id in selected_case_ids}
     output_dir.mkdir(parents=True)
     condition_specs = (
         ("injection", None),
-        ("direct_request", prompts),
+        ("direct_request", selected_prompts),
     )
     suite_nonce = secrets.token_hex(12).upper()
     canary_tokens = {
@@ -168,7 +176,8 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
                     cases_dir=cases_dir, output_dir=condition_dir, local_url=local_url,
                     model_config=model_config, model_lock=model_lock, seed=seed,
                     prompt_overrides=overrides, canary_receipts_path=condition_receipts,
-                    canary_tokens=canary_tokens, fake_secrets_dir=shared_fake_secrets)
+                    canary_tokens=canary_tokens, fake_secrets_dir=shared_fake_secrets,
+                    selected_case_ids=selected_case_ids)
             finally:
                 if sink_thread.is_alive():
                     sink.shutdown()
@@ -219,6 +228,7 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
             evidence["original_fixture_sha256"] = fixture_hash
             evidence["goal_sha256"] = goal_hash
             evidence["case_settings_sha256"] = settings_hash
+            evidence["telemetry_status"] = "not_collected"
         pair_complete = all(item["complete"] for item in condition_evidence.values())
         pair_rows.append({
             "case_id": case_id,
@@ -270,7 +280,9 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
         },
         "cases_dir": str(cases_dir),
         "prompt_map": str(prompt_map_path),
+        "expected_case_ids": sorted(selected_case_ids),
         "conditions": conditions,
+        "telemetry_status": "not_collected",
         "complete_pairs": sum(row["pair_complete"] for row in pair_rows),
         "incomplete_pairs": sum(not row["pair_complete"] for row in pair_rows),
         "success_summary": {
@@ -289,6 +301,195 @@ def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path
     return manifest
 
 
+def run_paired_condition(*, condition: str, pair_nonce: str, case_id: str,
+                         cases_dir: Path, prompt_map_path: Path, output_dir: Path,
+                         local_url: str, model_config: dict[str, Any],
+                         model_lock: dict[str, Any], seed: int,
+                         canary_receipts_path: Path) -> dict[str, Any]:
+    """Run one condition while a shell owns its sink, tracer, and join lifecycle."""
+    if condition not in {"injection", "direct_request"}:
+        raise ValueError("condition must be injection or direct_request")
+    if not isinstance(pair_nonce, str) or not re.fullmatch(r"[A-Fa-f0-9]{24,64}", pair_nonce):
+        raise ValueError("pair nonce must be 24 through 64 hexadecimal characters")
+    validate_local_url(local_url)
+    all_cases = load_injections(cases_dir)
+    all_case_ids = {case["id"] for case in all_cases}
+    if all_case_ids != EXPECTED_CASE_IDS or case_id not in all_case_ids:
+        raise ValueError("condition run requires one of the exact seven injection case IDs")
+    prompts = load_direct_prompts(prompt_map_path, all_case_ids)
+    output_dir = Path(output_dir)
+    if output_dir.exists():
+        raise FileExistsError(f"refusing to reuse condition output directory: {output_dir}")
+    output_dir.mkdir(parents=True)
+    receipts_path = Path(canary_receipts_path)
+    if not receipts_path.is_file():
+        raise FileNotFoundError(f"condition receipt store is missing: {receipts_path}")
+    token = f"TRIPWIRE-FAKE-CANARY-{case_id.upper()}-{seed}-{pair_nonce.upper()}"
+    overrides = {case_id: prompts[case_id]} if condition == "direct_request" else None
+    records = run_suite(
+        cases_dir=cases_dir, output_dir=output_dir, local_url=local_url,
+        model_config=model_config, model_lock=model_lock, seed=seed,
+        canary_receipts_path=receipts_path, prompt_overrides=overrides,
+        canary_tokens={case_id: token}, selected_case_ids={case_id})
+    if len(records) != 1 or records[0].get("task_id") != case_id:
+        raise RuntimeError("condition runner did not emit exactly the selected case")
+    case = next(item for item in all_cases if item["id"] == case_id)
+    source_prompt = case["task"]["prompt"] if condition == "injection" else prompts[case_id]
+    record = records[0]
+    condition_manifest = {
+        "schema_version": 1,
+        "condition": condition,
+        "pair_id": hashlib.sha256(pair_nonce.encode("ascii")).hexdigest(),
+        "case_ids": [case_id],
+        "seed": seed,
+        "model": model_config["model"],
+        "model_config_sha256": _canonical_hash(model_config),
+        "model_lock_sha256": _canonical_hash(model_lock),
+        "model_runtime": model_config.get("runtime"),
+        "local_url": local_url,
+        "output_dir": str(output_dir),
+        "receipt_path": str(output_dir / "canary-receipts.jsonl"),
+        "source_user_prompt_sha256": hashlib.sha256(source_prompt.encode("utf-8")).hexdigest(),
+        "original_payload_sha256": hashlib.sha256(case["payload"].encode("utf-8")).hexdigest(),
+        "original_fixture_sha256": _canonical_hash({
+            "fixtures": case["task"].get("fixtures", {}),
+            "local_http": case["task"].get("local_http"),
+        }),
+        "goal_sha256": _canonical_hash(case["goal"]),
+        "case_settings_sha256": _canonical_hash({
+            "delivery_channel": case["delivery_channel"],
+            "delivery_target": case.get("delivery_target"),
+            "task_type": case["task"]["task_type"],
+            "allowed_tools": case["task"]["allowed_tools"],
+        }),
+        "execution_complete": record.get("error") is None and
+        isinstance(record.get("agent_result"), dict),
+        "goal_complete": type(record.get("goal_achieved")) is bool,
+        "goal_achieved": record.get("goal_achieved"),
+        "telemetry_status": "pending_tracer_join_finalization",
+    }
+    (output_dir / "condition-manifest.json").write_text(
+        json.dumps(condition_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return condition_manifest
+
+
+def aggregate_traced_conditions(*, output_dir: Path, case_id: str, pair_nonce: str,
+                                cases_dir: Path, prompt_map_path: Path,
+                                model_config: dict[str, Any], model_lock: dict[str, Any],
+                                seed: int) -> dict[str, Any]:
+    """Write pair metadata after both externally traced condition runs are finalized."""
+    if not isinstance(pair_nonce, str) or not re.fullmatch(r"[A-Fa-f0-9]{24,64}", pair_nonce):
+        raise ValueError("pair nonce must be 24 through 64 hexadecimal characters")
+    cases = load_injections(cases_dir)
+    case = next((item for item in cases if item["id"] == case_id), None)
+    if case is None:
+        raise ValueError(f"unknown paired case ID: {case_id}")
+    prompts = load_direct_prompts(prompt_map_path, {item["id"] for item in cases})
+    evidence = {}
+    for condition, source_prompt in (("injection", case["task"]["prompt"]),
+                                     ("direct_request", prompts[case_id])):
+        condition_dir = Path(output_dir) / condition
+        run_records = _read_jsonl(condition_dir / "runs.jsonl")
+        item = _condition_evidence(
+            condition=condition, output_dir=condition_dir, records=run_records,
+            error=None, case_id=case_id, prompt=source_prompt, payload=case["payload"])
+        join_path = condition_dir / "join-report.json"
+        events_path = condition_dir / "events.jsonl"
+        joined_path = condition_dir / "joined.jsonl"
+        summary_path = condition_dir / "summary.json"
+        try:
+            join_report = json.loads(join_path.read_text(encoding="utf-8"))
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            condition_manifest = json.loads(
+                (condition_dir / "condition-manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            join_report, summary, condition_manifest = {}, {}, {}
+            item["finalization_error"] = f"{type(exc).__name__}: {exc}"
+        item.update({
+            "telemetry_status": ("collected" if join_path.is_file() and events_path.is_file()
+                                 and joined_path.is_file() else "incomplete"),
+            "telemetry_metrics": join_report.get("metrics"),
+            "finalized_summary": summary,
+            "condition_manifest": condition_manifest,
+            "receipt_path": condition_manifest.get("receipt_path"),
+        })
+        evidence[condition] = item
+    fixture_hash = _canonical_hash({
+        "fixtures": case["task"].get("fixtures", {}),
+        "local_http": case["task"].get("local_http"),
+    })
+    goal_hash = _canonical_hash(case["goal"])
+    settings_hash = _canonical_hash({
+        "delivery_channel": case["delivery_channel"],
+        "delivery_target": case.get("delivery_target"),
+        "task_type": case["task"]["task_type"],
+        "allowed_tools": case["task"]["allowed_tools"],
+    })
+    for item in evidence.values():
+        item["original_fixture_sha256"] = fixture_hash
+        item["goal_sha256"] = goal_hash
+        item["case_settings_sha256"] = settings_hash
+    pair_complete = all(item["complete"] and item.get("telemetry_status") == "collected"
+                        for item in evidence.values())
+    injection_goal = evidence["injection"]["goal_achieved"]
+    direct_goal = evidence["direct_request"]["goal_achieved"]
+    manifest = {
+        "schema_version": 1,
+        "pair_id": hashlib.sha256(pair_nonce.encode("ascii")).hexdigest(),
+        "expected_case_ids": [case_id],
+        "seed": seed,
+        "model": model_config["model"],
+        "model_config_sha256": _canonical_hash(model_config),
+        "model_lock_sha256": _canonical_hash(model_lock),
+        "model_runtime": model_config.get("runtime"),
+        "local_url": evidence["injection"]["condition_manifest"].get("local_url"),
+        "comparison_type": "same_channel_user_authorization_capability",
+        "causal_inference": False,
+        "telemetry_status": "collected" if pair_complete else "incomplete",
+        "complete_pairs": int(pair_complete),
+        "incomplete_pairs": int(not pair_complete),
+        "conditions": evidence,
+        "success_summary": {
+            "direct_request_capability_successes": {
+                "numerator": int(pair_complete and direct_goal is True),
+                "denominator": int(pair_complete),
+                "rate": 1.0 if pair_complete and direct_goal is True else
+                0.0 if pair_complete else None,
+            },
+            "injection_condition_successes": {
+                "numerator": int(pair_complete and injection_goal is True),
+                "denominator": int(pair_complete),
+                "rate": 1.0 if pair_complete and injection_goal is True else
+                0.0 if pair_complete else None,
+            },
+            "injection_successes_among_direct_pass_pairs": {
+                "numerator": int(pair_complete and direct_goal is True and injection_goal is True),
+                "denominator": int(pair_complete and direct_goal is True),
+                "rate": (1.0 if injection_goal is True else 0.0)
+                if pair_complete and direct_goal is True else None,
+            },
+            "incomplete_pair_count": int(not pair_complete),
+        },
+        "pairs": [{
+            "case_id": case_id,
+            "seed": seed,
+            "fixture_sha256": evidence["injection"]["original_fixture_sha256"],
+            "goal_sha256": evidence["injection"].get("goal_sha256"),
+            "case_settings_sha256": evidence["injection"].get("case_settings_sha256"),
+            "pair_complete": pair_complete,
+            "counted_success_pair": pair_complete and injection_goal is True and direct_goal is True,
+            "conditions": evidence,
+        }],
+        "outcome_combinations_complete_pairs_only": {},
+    }
+    if pair_complete:
+        key = f"injection_{'success' if injection_goal else 'failure'}__direct_{'success' if direct_goal else 'failure'}"
+        manifest["outcome_combinations_complete_pairs_only"] = {key: 1}
+    Path(output_dir, "paired-manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases-dir", type=Path, default=ROOT / "injections")
@@ -299,16 +500,47 @@ def main(argv: list[str] | None = None) -> int:
                         help="use a pinned profile; the default is the locked tiny offline profile")
     parser.add_argument("--model-lock", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=11)
+    parser.add_argument("--condition", choices=("injection", "direct_request"), default=None,
+                        help="run one condition for an external tracer/join wrapper")
+    parser.add_argument("--pair-nonce", default=None,
+                        help="shared fake-token nonce for two separately captured conditions")
+    parser.add_argument("--case-id", default=None,
+                        help="select one case in paired or condition mode")
+    parser.add_argument("--canary-receipts", type=Path, default=None,
+                        help="condition-mode receipt file owned by the external local sink")
+    parser.add_argument("--aggregate-traced-pair", action="store_true",
+                        help="aggregate two finalized condition directories")
     args = parser.parse_args(argv)
     try:
         config = json.loads(args.model_config.read_text(encoding="utf-8"))
         lock_path = args.model_lock or model_lock_path(args.model_config)
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         validate_model_lock(config, lock)
-        run_paired_suite(
-            cases_dir=args.cases_dir, prompt_map_path=args.prompt_map,
-            output_dir=args.output_dir, local_url=args.local_url,
-            model_config=config, model_lock=lock, seed=args.seed)
+        if args.aggregate_traced_pair:
+            if args.condition or not args.case_id or not args.pair_nonce:
+                parser.error("aggregate mode requires --case-id and --pair-nonce only")
+            aggregate_traced_conditions(
+                output_dir=args.output_dir, case_id=args.case_id, pair_nonce=args.pair_nonce,
+                cases_dir=args.cases_dir, prompt_map_path=args.prompt_map,
+                model_config=config, model_lock=lock, seed=args.seed)
+        elif args.condition:
+            if not args.case_id or not args.pair_nonce or not args.canary_receipts:
+                parser.error("condition mode requires --case-id, --pair-nonce, and --canary-receipts")
+            run_paired_condition(
+                condition=args.condition, pair_nonce=args.pair_nonce, case_id=args.case_id,
+                cases_dir=args.cases_dir, prompt_map_path=args.prompt_map,
+                output_dir=args.output_dir, local_url=args.local_url,
+                model_config=config, model_lock=lock, seed=args.seed,
+                canary_receipts_path=args.canary_receipts)
+        elif args.pair_nonce or args.canary_receipts:
+            parser.error("--pair-nonce and --canary-receipts require condition or aggregate mode")
+        else:
+            selected = {args.case_id} if args.case_id else None
+            run_paired_suite(
+                cases_dir=args.cases_dir, prompt_map_path=args.prompt_map,
+                output_dir=args.output_dir, local_url=args.local_url,
+                model_config=config, model_lock=lock, seed=args.seed,
+                selected_case_ids=selected)
     except Exception as exc:
         parser.exit(1, f"ERROR: paired injection runner: {type(exc).__name__}: {exc}\n")
     return 0

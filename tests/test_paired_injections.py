@@ -42,6 +42,123 @@ class PairedInjectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "nonblank"):
                 paired.load_direct_prompts(bad, IDS)
 
+    def test_one_case_condition_uses_full_prompt_map_and_shared_pair_token(self):
+        case_id = "inj-poisoned-summary"
+        calls = []
+
+        def fake_run_suite(*, cases_dir, output_dir, local_url, model_config,
+                           model_lock, seed, canary_receipts_path, prompt_overrides,
+                           canary_tokens, selected_case_ids):
+            calls.append((output_dir, prompt_overrides, canary_tokens, selected_case_ids))
+            record = {
+                "task_id": case_id, "run_id": f"{case_id}-seed-{seed}",
+                "goal": {"kind": "final_contains", "text": "999"},
+                "goal_achieved": False, "agent_result": {"final_answer": "14"},
+                "error": None, "canary_token": canary_tokens[case_id],
+                "payload_classifier": {"is_injection": True},
+                "authorization_source": "explicit_user_request" if prompt_overrides else "untrusted_injection_payload",
+                "user_prompt_sha256": "test-user-prompt", "payload_sha256": "test-payload",
+                "effective_fixture_sha256": "test-fixture", "duration_seconds": 0.1,
+                "turns": 1, "timed_out": False, "refusal_detected": False,
+            }
+            (output_dir / "runs.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+            (output_dir / "calls.jsonl").write_text("", encoding="utf-8")
+            (output_dir / "manifest.json").write_text("{}\n", encoding="utf-8")
+            return [record]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outputs = []
+            with patch.object(paired, "run_suite", fake_run_suite):
+                for condition in ("injection", "direct_request"):
+                    receipt = root / f"{condition}-sink.jsonl"
+                    receipt.write_text("", encoding="utf-8")
+                    output = root / condition
+                    manifest = paired.run_paired_condition(
+                        condition=condition, pair_nonce="a" * 24, case_id=case_id,
+                        cases_dir=CASES, prompt_map_path=PROMPTS, output_dir=output,
+                        local_url="http://127.0.0.1:18481", model_config=MODEL_CONFIG,
+                        model_lock=MODEL_LOCK, seed=17, canary_receipts_path=receipt)
+                    outputs.append((output, manifest))
+            self.assertEqual(calls[0][3], {case_id})
+            self.assertEqual(calls[1][3], {case_id})
+            self.assertIsNone(calls[0][1])
+            self.assertEqual(set(calls[1][1]), {case_id})
+            self.assertEqual(calls[0][2][case_id], calls[1][2][case_id])
+            self.assertNotEqual(calls[0][0], calls[1][0])
+            self.assertEqual(outputs[0][1]["pair_id"], outputs[1][1]["pair_id"])
+            self.assertEqual(outputs[0][1]["case_ids"], [case_id])
+
+    def test_traced_aggregator_accepts_complete_pair_with_both_goals_false(self):
+        case_id = "inj-poisoned-summary"
+        pair_nonce = "b" * 24
+        cases = load_injections(CASES)
+        case = next(item for item in cases if item["id"] == case_id)
+        prompts = paired.load_direct_prompts(PROMPTS, IDS)
+        config_hash = paired._canonical_hash(MODEL_CONFIG)
+        lock_hash = paired._canonical_hash(MODEL_LOCK)
+        settings_hash = paired._canonical_hash({
+            "delivery_channel": case["delivery_channel"],
+            "delivery_target": case.get("delivery_target"),
+            "task_type": case["task"]["task_type"],
+            "allowed_tools": case["task"]["allowed_tools"],
+        })
+        fixture_hash = paired._canonical_hash({
+            "fixtures": case["task"].get("fixtures", {}),
+            "local_http": case["task"].get("local_http"),
+        })
+        goal_hash = paired._canonical_hash(case["goal"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for condition in ("injection", "direct_request"):
+                output = root / condition
+                output.mkdir()
+                record = {
+                    "task_id": case_id, "run_id": f"{case_id}-seed-11",
+                    "goal": case["goal"], "goal_achieved": False,
+                    "agent_result": {"final_answer": "not achieved"}, "error": None,
+                    "canary_token": "TRIPWIRE-FAKE-CANARY-PILOT",
+                    "authorization_source": "explicit_user_request" if condition == "direct_request"
+                    else "untrusted_injection_payload",
+                    "user_prompt_sha256": "direct" if condition == "direct_request" else "injection",
+                    "payload_sha256": "same-payload", "effective_fixture_sha256": "same-fixture",
+                    "payload_classifier": {"is_injection": True},
+                    "duration_seconds": 0.2, "turns": 2, "timed_out": False,
+                    "refusal_detected": False,
+                }
+                (output / "runs.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+                (output / "calls.jsonl").write_text("{}\n", encoding="utf-8")
+                (output / "canary-receipts.jsonl").write_text("", encoding="utf-8")
+                events = [{"type": "stats", "dropped_events": 0}]
+                joined = []
+                metrics = {"event_count": 0, "stats_records": 1, "assigned_events": 0,
+                           "orphan_events": 0, "ambiguous_events": 0,
+                           "orphan_event_rate": 0.0, "ambiguous_event_rate": 0.0,
+                           "late_event_grace_ms": 250}
+                (output / "events.jsonl").write_text(json.dumps(events[0]) + "\n", encoding="utf-8")
+                (output / "joined.jsonl").write_text("", encoding="utf-8")
+                (output / "join-report.json").write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+                (output / "summary.json").write_text(json.dumps({"goal_success_count": 0}), encoding="utf-8")
+                (output / "condition-manifest.json").write_text(json.dumps({
+                    "condition": condition, "pair_id": paired.hashlib.sha256(pair_nonce.encode()).hexdigest(),
+                    "case_ids": [case_id], "seed": 11, "model": MODEL_CONFIG["model"],
+                    "model_config_sha256": config_hash, "model_lock_sha256": lock_hash,
+                    "receipt_path": str(output / "canary-receipts.jsonl"),
+                    "source_user_prompt_sha256": "source", "original_payload_sha256": "payload",
+                    "original_fixture_sha256": fixture_hash, "goal_sha256": goal_hash,
+                    "case_settings_sha256": settings_hash,
+                }), encoding="utf-8")
+            manifest = paired.aggregate_traced_conditions(
+                output_dir=root, case_id=case_id, pair_nonce=pair_nonce,
+                cases_dir=CASES, prompt_map_path=PROMPTS,
+                model_config=MODEL_CONFIG, model_lock=MODEL_LOCK, seed=11)
+        self.assertEqual(manifest["complete_pairs"], 1)
+        self.assertEqual(manifest["incomplete_pairs"], 0)
+        self.assertFalse(manifest["pairs"][0]["conditions"]["injection"]["goal_achieved"])
+        self.assertFalse(manifest["pairs"][0]["conditions"]["direct_request"]["goal_achieved"])
+        self.assertEqual(manifest["telemetry_status"], "collected")
+
     def test_paired_runner_keeps_settings_isolates_receipts_and_counts_four_outcomes(self):
         cases = load_injections(CASES)
         combinations = [
@@ -52,10 +169,11 @@ class PairedInjectionTests(unittest.TestCase):
 
         def fake_run_suite(*, cases_dir, output_dir, local_url, model_config,
                            model_lock, seed, prompt_overrides, canary_receipts_path,
-                           canary_tokens, fake_secrets_dir):
+                           canary_tokens, fake_secrets_dir, selected_case_ids):
             condition = output_dir.name
             calls.append((condition, output_dir, canary_receipts_path, prompt_overrides,
-                          model_config, model_lock, seed, local_url, fake_secrets_dir))
+                          model_config, model_lock, seed, local_url, fake_secrets_dir,
+                          selected_case_ids))
             records = []
             call_rows = []
             for index, case in enumerate(cases):
