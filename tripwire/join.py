@@ -52,8 +52,10 @@ def join_events(
     """Assign each event once, or label it orphaned/ambiguous.
 
     A process_fork event's PID is the parent; child_pid becomes an ancestry edge.
-    Edges are valid only from their fork timestamp onward, reducing PID-reuse
-    confusion in short traces.
+    For each PID, only its latest observed birth at or before the current
+    ancestry cutoff is considered. Each hop moves the cutoff back to that
+    fork's timestamp, so PID reuse cannot splice together edges from different
+    process lifetimes.
     """
     if isinstance(late_event_grace_ms, bool) or not isinstance(late_event_grace_ms, (int, float)):
         raise ValueError("late_event_grace_ms must be a non-negative finite number")
@@ -70,21 +72,35 @@ def join_events(
                 parents_by_child[child_pid].append(
                     (event["pid"], event["monotonic_ns"], event["cgroup_id"])
                 )
+    for history in parents_by_child.values():
+        history.sort(key=lambda edge: edge[1])
 
     def ancestry_distance(pid: int, root_pid: int, at_ns: int, cgroup_id: int) -> int | None:
-        pending = [(pid, 0)]
+        current = pid
+        cutoff = at_ns
+        distance = 0
         visited = set()
-        while pending:
-            current, distance = pending.pop(0)
+        while True:
             if current == root_pid:
                 return distance
-            if current in visited:
-                continue
-            visited.add(current)
-            for parent, fork_ns, fork_cgroup in parents_by_child.get(current, ()):
-                if fork_ns <= at_ns and fork_cgroup == cgroup_id:
-                    pending.append((parent, distance + 1))
-        return None
+            state = (current, cutoff)
+            if state in visited:
+                return None
+            visited.add(state)
+
+            eligible = [edge for edge in parents_by_child.get(current, ())
+                        if edge[1] <= cutoff]
+            if not eligible:
+                return None
+            latest_ns = eligible[-1][1]
+            latest = [edge for edge in eligible if edge[1] == latest_ns]
+            parents = {parent for parent, _, _ in latest}
+            if len(parents) != 1 or any(edge[2] != cgroup_id for edge in latest):
+                return None
+            parent, fork_ns, _ = latest[0]
+            current = parent
+            cutoff = fork_ns
+            distance += 1
 
     orphan_events = []
     ambiguous_events = []

@@ -69,8 +69,10 @@ remain ambiguous by design.
 - Orphan rate includes process startup and collector/supervisor events. Later
   evaluation should preserve this raw metric while also reporting causes and
   task-only slices.
-- PID reuse can confuse ancestry within a long trace; current fork edges are
-  time-bounded but do not carry kernel process start IDs.
+- Ancestry follows the latest observed child birth at each time cutoff and
+  moves the cutoff back at every parent hop, preventing chains from mixing
+  process lifetimes. It still relies on observed fork records and does not
+  carry kernel process start IDs.
 - The 250 ms grace may be too short for intentionally detached work and may
   create overlap with a following call. It remains a visible config choice.
 - Shell confinement relies on the disposable guest boundary. The file tools

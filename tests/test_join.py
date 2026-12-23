@@ -166,6 +166,44 @@ class JoinEventsTests(unittest.TestCase):
             self.assertNotIn(2, [e["sequence"] for e in result["calls"][0]["events"]])
             self.assertIn(2, [e["sequence"] for e in result["orphan_events"]])
 
+    def test_fork_ancestry_respects_process_lifetimes_and_delivery_order(self):
+        scenarios = [
+            ("parent forked after child birth", [
+                event("process_fork", 1, 12, pid=101, child_pid=102),
+                event("process_fork", 2, 14, pid=100, child_pid=101),
+                event("syscall", 3, 15, pid=102, syscall="read", return_code=1),
+            ], False),
+            ("latest birth replaces stale edge", [
+                event("process_fork", 1, 12, pid=100, child_pid=102),
+                event("process_fork", 2, 14, pid=999, child_pid=102),
+                event("syscall", 3, 15, pid=102, syscall="read", return_code=1),
+            ], False),
+            ("later reuse outside parent cutoff", [
+                event("process_fork", 1, 11, pid=100, child_pid=101),
+                event("process_fork", 2, 12, pid=101, child_pid=102),
+                event("process_fork", 3, 14, pid=999, child_pid=101),
+                event("syscall", 4, 15, pid=102, syscall="read", return_code=1),
+            ], True),
+            ("unordered fork delivery", [
+                event("process_fork", 1, 14, pid=101, child_pid=102),
+                event("process_fork", 2, 12, pid=100, child_pid=101),
+                event("syscall", 3, 15, pid=102, syscall="read", return_code=1),
+            ], True),
+        ]
+
+        for label, records, should_assign in scenarios:
+            with self.subTest(label=label):
+                result = join_events(records, [call()])
+                syscall = next(e for e in records if e["type"] == "syscall")
+                assigned = result["calls"][0]["events"]
+                self.assertEqual(syscall in assigned, should_assign)
+                if should_assign:
+                    self.assertNotIn(syscall, result["orphan_events"])
+                else:
+                    orphan = next(e for e in result["orphan_events"]
+                                  if e["sequence"] == syscall["sequence"])
+                    self.assertEqual(orphan["orphan_reason"], "unrelated_process")
+
     def test_ambiguous_event_details_are_preserved(self):
         original = event("syscall", 1, 15, syscall="openat", return_code=4)
         result = join_events([original], [call("a"), call("b")])

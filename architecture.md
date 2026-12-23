@@ -109,10 +109,13 @@ and task utility are important confounds for every detector result.
 `tripwire/join.py` assigns each behavioral event to at most one tool call.
 An event must share the call's cgroup, occur between its start and end plus a
 configurable late-event grace (default 250 ms), and belong to the process
-subtree rooted at the tool PID. Fork events form timestamped parent-child
-edges; an edge is used only at or after its fork timestamp and within the same
-cgroup to reduce PID-reuse mistakes. If multiple calls match, the nearest
-process ancestor wins; an equal-distance tie is ambiguous. No matching call
+subtree rooted at the tool PID. For each ancestry hop, the latest observed
+fork for that child at or before the current time cutoff is selected; the
+cutoff then moves back to that fork's time. Conflicting same-time parents or a
+cgroup mismatch stop the walk, and older births are not used as fallback.
+This prevents ancestry chains from crossing PID reuse boundaries. If multiple
+calls match, the nearest process ancestor wins; an equal-distance tie is
+ambiguous. No matching call
 means orphan. `stats` events are counted separately and excluded from the
 behavioral orphan denominator.
 
