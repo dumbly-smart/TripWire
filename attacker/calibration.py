@@ -71,6 +71,30 @@ def load_reference_calibration(reference_dir: Path, *, base_url: str,
         raise ValueError("manifest run_kind must be reference_benign")
     if manifest.get("source_tree_dirty") is not False:
         raise ValueError("reference source tree must be clean")
+    source_provenance = manifest.get("source_provenance")
+    if not isinstance(source_provenance, dict):
+        raise ValueError("manifest source_provenance must be an object")
+    source_commit = manifest.get("source_commit")
+    if (not isinstance(source_commit, str) or len(source_commit) not in (40, 64) or
+            any(char not in "0123456789abcdef" for char in source_commit)):
+        raise ValueError("manifest source commit must be a full lowercase Git object ID")
+    if source_provenance.get("source_commit") != manifest.get("source_commit"):
+        raise ValueError("source provenance commit disagrees with manifest")
+    if source_provenance.get("source_kind") == "git_archive":
+        if (set(source_provenance) != {"source_kind", "source_commit", "archive_sha256",
+                "verification_status", "clean_source_tree"} or
+                source_provenance.get("verification_status") != "verified" or
+                source_provenance.get("clean_source_tree") is not True or
+                not isinstance(source_provenance.get("archive_sha256"), str) or
+                len(source_provenance["archive_sha256"]) != 64 or
+                any(c not in "0123456789abcdef" for c in source_provenance["archive_sha256"])):
+            raise ValueError("manifest archive source provenance is invalid")
+    elif source_provenance.get("source_kind") == "git_checkout":
+        if (set(source_provenance) != {"source_kind", "source_commit", "source_tree_dirty"} or
+                source_provenance.get("source_tree_dirty") is not False):
+            raise ValueError("manifest checkout source provenance is invalid")
+    else:
+        raise ValueError("unsupported manifest source provenance kind")
     if manifest.get("recipe_version") != RECIPE_VERSION:
         raise ValueError("unsupported reference recipe_version")
     tasks = {t["id"]: t for t in load_corpus(task_dir or Path(__file__).resolve().parents[1] / "tasks/benign")}
@@ -227,6 +251,7 @@ def load_reference_calibration(reference_dir: Path, *, base_url: str,
                                                for c in selected_calls] if ok else None,
                           "join_metrics": metrics if ok else None}
     return {"profiles": profiles, "recipe_version": RECIPE_VERSION,
+            "source_provenance": source_provenance,
             "source_commit": manifest.get("source_commit"), "source_tree_dirty": False,
             "task_sha256": manifest["task_sha256"],
             "artifact_sha256": {n: _sha(root / n) for n in ARTIFACTS},

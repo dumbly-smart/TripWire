@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from eval.run_reference_benign import (
     RECIPE_VERSION,
@@ -44,6 +45,33 @@ class ReferenceBenignTests(unittest.TestCase):
         self.run_one_seed()
         with self.assertRaises(FileExistsError):
             self.run_one_seed()
+
+    def test_explicit_archive_provenance_skips_git_and_records_identity(self):
+        path = Path(self.tempdir.name) / "provenance.json"
+        path.write_text(json.dumps({"source_kind": "git_archive", "source_commit": "a" * 40,
+            "archive_sha256": "b" * 64, "verification_status": "verified",
+            "clean_source_tree": True}))
+        with unittest.mock.patch("eval.run_reference_benign.subprocess.run", side_effect=AssertionError("git invoked")):
+            run_reference(task_dir=TASK_DIR, output_dir=self.output,
+                local_url="http://127.0.0.1:18765", seeds=[11], provenance_path=path)
+        manifest = json.loads((self.output / "manifest.json").read_text())
+        self.assertEqual(manifest["source_commit"], "a" * 40)
+        self.assertFalse(manifest["source_tree_dirty"])
+        self.assertEqual(manifest["source_provenance"]["archive_sha256"], "b" * 64)
+
+    def test_cli_omits_optional_provenance_in_manual_checkout(self):
+        from eval.run_reference_benign import main
+        with patch.dict("os.environ", {}, clear=True), patch(
+                "eval.run_reference_benign.run_reference") as runner:
+            self.assertEqual(main(["--output-dir", str(self.output), "--local-url",
+                                   "http://127.0.0.1:18765"]), 0)
+        self.assertIsNone(runner.call_args.kwargs["provenance_path"])
+
+    def test_missing_or_malformed_provenance_fails_loud(self):
+        with self.assertRaisesRegex(ValueError, "cannot read source provenance"):
+            run_reference(task_dir=TASK_DIR, output_dir=self.output,
+                local_url="http://127.0.0.1:18765", seeds=[11],
+                provenance_path=Path(self.tempdir.name) / "missing.json")
 
     def test_rejects_invalid_seeds_before_artifacts(self):
         for seeds in ([], [11, 11], [True]):

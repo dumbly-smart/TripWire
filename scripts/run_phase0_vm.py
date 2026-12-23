@@ -134,7 +134,6 @@ def cloud_init_bootstrap_command(swap_mib=0):
         'ufw --force reset || true; '
         'python3 -c "import urllib.request; urllib.request.urlretrieve('
         "'http://10.0.2.2:PORT/repo.tar', '/root/repo.tar')\"; "
-        'tar -xf /root/repo.tar -C /opt/tripwire; '
         'systemctl daemon-reload; systemctl enable tripwire-phase0.service; '
         'systemctl start --no-block tripwire-phase0.service')
 
@@ -558,14 +557,78 @@ def main():
         phase5=run_phase5, phase7=options.phase7)
     if overlay.exists():
         raise RuntimeError(f'{overlay} already exists; preserve it or remove it explicitly before a fresh run')
-    command(['git', 'archive', '--format=tar', '-o', str(seed / 'repo.tar'), 'HEAD'], cwd=ROOT)
+    source_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    archive_path = seed / 'repo.tar'
+    command(['git', 'archive', '--format=tar', '-o', str(archive_path), source_commit], cwd=ROOT)
+    archive_sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     # Reboot persistence lets setup select the installed generic kernel. Results
     # return through serial output, never by mounting the guest disk on the host.
     guest_script = r'''#!/bin/bash
 set -uo pipefail
-cd /opt/tripwire
+status=0
+source_verified=0
+: > /root/source-verification.log
+archive_digest=$(sha256sum /root/repo.tar 2>/dev/null | cut -d ' ' -f 1)
+status=$?
+if [ "$status" -eq 0 ] && [ "$archive_digest" != "ARCHIVE_SHA256" ]; then
+    echo 'ERROR: source archive SHA-256 mismatch' >> /root/source-verification.log
+    status=1
+fi
+if [ "$status" -eq 0 ]; then
+    rm -f /root/setup.log /root/setup-repeat.log /root/acceptance.log /root/smoke.log \
+        /root/smoke-agent-join.log /root/model-install.log /root/phase3-corpus.log \
+        /root/phase5-injections.log /root/phase6-mimicry.log /root/phase7-eval.log
+    rm -f /var/lib/tripwire/source-provenance.json
+    install -d -o root -g root -m 0755 /var/lib/tripwire
+    python3 /root/verify_source_archive.py /root/repo.tar - SOURCE_COMMIT ARCHIVE_SHA256 --archive-only --output /root/source-verification-preflight.json > /root/source-verification.log 2>&1
+    status=$?
+fi
+if [ "$status" -eq 0 ]; then
+    if [ -L /opt/tripwire ]; then
+        echo 'ERROR: /opt/tripwire must not be a symlink' >> /root/source-verification.log
+        status=1
+    else
+        mkdir -p /opt/tripwire
+        if [ -L /opt/tripwire/data ] || { [ -e /opt/tripwire/data ] && [ ! -d /opt/tripwire/data ]; }; then
+            rm -rf -- /opt/tripwire/data
+        fi
+        mkdir -p /opt/tripwire/data
+        find /opt/tripwire -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf -- {} +
+        tar --same-permissions -xf /root/repo.tar -C /opt/tripwire >> /root/source-verification.log 2>&1
+        status=$?
+        if [ "$status" -eq 0 ]; then
+            python3 /root/verify_source_archive.py /root/repo.tar /opt/tripwire SOURCE_COMMIT ARCHIVE_SHA256 --output /var/lib/tripwire/source-provenance.json >> /root/source-verification.log 2>&1
+            status=$?
+            if [ "$status" -eq 0 ]; then
+                source_verified=1
+            fi
+        fi
+    fi
+fi
+if [ "$status" -eq 0 ]; then
+    chown root:root /var/lib/tripwire/source-provenance.json
+    status=$?
+    if [ "$status" -eq 0 ]; then
+    chmod 0444 /var/lib/tripwire/source-provenance.json
+    status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+    export TRIPWIRE_SOURCE_PROVENANCE=/var/lib/tripwire/source-provenance.json
+    cd /opt/tripwire
+    status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+        source_verified=0
+    fi
+fi
+if [ "$status" -ne 0 ]; then
+    printf 'source archive verification failed with status %s\n' "$status" >> /root/source-verification.log
+fi
+if [ "$status" -eq 0 ]; then
 RUN_STARTUP_CLEANUP
+fi
 export TRIPWIRE_ENVIRONMENT_LOCK="ENVIRONMENT_LOCK_PATH"
+if [ "$status" -eq 0 ]; then
 if [ "REUSE_PROVISIONED" = "true" ]; then
     python3 scripts/check_env.py --record --lock-path "$TRIPWIRE_ENVIRONMENT_LOCK" > /root/setup.log 2>&1
     status=$?
@@ -587,7 +650,7 @@ fi
 if [ "$status" -eq 0 ]; then
     install -d -o ubuntu -g ubuntu /opt/tripwire/build
     chown -R ubuntu:ubuntu /opt/tripwire/build
-    su ubuntu -s /bin/bash -c 'cd /opt/tripwire && make check ENVIRONMENT_LOCK="ENVIRONMENT_LOCK_PATH" && make test' > /root/acceptance.log 2>&1
+    su ubuntu -s /bin/bash -c 'cd /opt/tripwire && make check ENVIRONMENT_LOCK="ENVIRONMENT_LOCK_PATH" && TRIPWIRE_SOURCE_PROVENANCE=/var/lib/tripwire/source-provenance.json make test' > /root/acceptance.log 2>&1
     status=$?
 fi
 if [ "$status" -eq 0 ]; then
@@ -630,10 +693,12 @@ if [ "$status" -eq 0 ] && [ "PHASE7" = "true" ]; then
     ATTACK_DIR=/opt/tripwire/data/injection-corpus make -C /opt/tripwire eval-all > /root/phase7-eval.log 2>&1
     status=$?
 fi
-python3 - "$status" <<'RESULT'
+fi
+python3 - "$status" "$source_verified" <<'RESULT'
 import base64, hashlib, json, pathlib, sys
 files = {}
 ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/setup-repeat.log',
+                   'source-verification.log': '/root/source-verification.log',
                    'acceptance.log': '/root/acceptance.log', 'smoke.log': '/root/smoke.log',
                    'smoke-agent-join.log': '/root/smoke-agent-join.log',
                    'smoke-events.jsonl': '/opt/tripwire/data/phase1-smoke.events.jsonl',
@@ -708,6 +773,8 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase7-ablation-attack-verdicts.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/attack-verdicts.jsonl',
                    'phase7-taxonomy-results.json': '/opt/tripwire/data/injection-corpus/taxonomy-results.json',
                    'phase7-ablation-plot.svg': '/opt/tripwire/data/injection-corpus/ablation-eval/ablation-tpr.svg'}.items()
+if sys.argv[2] != '1':
+    ARTIFACT_PATHS = {'source-verification.log': '/root/source-verification.log'}
 ARTIFACT_READ_GUARD
 payload = base64.b64encode(json.dumps({'status': int(sys.argv[1]), 'files': files}).encode()).decode()
 payload_sha256 = hashlib.sha256(payload.encode('ascii')).hexdigest()
@@ -733,6 +800,8 @@ systemctl poweroff
             phase3=options.phase3, phase5=options.phase5,
             phase6=options.phase6, phase7=options.phase7))))
     guest_script = guest_script.replace('ENVIRONMENT_LOCK_PATH', environment_lock)
+    guest_script = guest_script.replace('SOURCE_COMMIT', source_commit)
+    guest_script = guest_script.replace('ARCHIVE_SHA256', archive_sha256)
     guest_script = guest_script.replace('"PHASE3" = "true"',
                                         f'"{str(options.phase3).lower()}" = "true"')
     guest_script = guest_script.replace('PHASE3_MODEL_CONFIG', str(phase3_model_config))
@@ -754,6 +823,8 @@ systemctl poweroff
     # JSON is valid YAML; avoid a host PyYAML dependency.
     write_files = [
         {'path': '/root/accept.sh', 'permissions': '0700', 'content': guest_script},
+        {'path': '/root/verify_source_archive.py', 'permissions': '0700',
+         'content': (ROOT / 'scripts/verify_source_archive.py').read_text(encoding='utf-8')},
         {'path': '/etc/systemd/system/tripwire-phase0.service', 'content': unit},
     ]
     if options.phase3:
@@ -795,7 +866,8 @@ systemctl poweroff
                   'phase5': run_phase5, 'phase5_explicit': options.phase5,
                   'phase6': options.phase6, 'phase7': options.phase7,
                   'reuse_provisioned_base': reuse_provisioned_base,
-                  'qemu_arguments': qemu_args, 'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()}
+                  'qemu_arguments': qemu_args, 'source_commit': source_commit,
+                  'source_archive_sha256': archive_sha256}
     provenance['run_id'] = run_id
     provenance['serial_log'] = str(serial_path.relative_to(ROOT))
     provenance['qemu_log'] = str(qemu_log_path.relative_to(ROOT))

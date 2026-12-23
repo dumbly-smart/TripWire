@@ -37,8 +37,12 @@ for _ in $(seq 1 100); do grep -q '^tripwire: attached ' "$run_dir/loader.log" &
 grep -q '^tripwire: attached ' "$run_dir/loader.log" || { cat "$run_dir/loader.log" >&2; exit 1; }
 (
     printf '%s\n' "$BASHPID" >"$cgroup_path/cgroup.procs"
+    provenance_args=()
+    if [[ -r ${TRIPWIRE_SOURCE_PROVENANCE:-} ]]; then
+        provenance_args=(--source-provenance "$TRIPWIRE_SOURCE_PROVENANCE")
+    fi
     exec runuser -u tripwire-agent -- python3 -m eval.run_reference_benign \
-        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port"
+        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" "${provenance_args[@]}"
 )
 sleep 1
 kill -INT "$tracer_pid"; wait "$tracer_pid"; tracer_pid=

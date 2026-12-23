@@ -203,7 +203,9 @@ class MimicryPlanTests(unittest.TestCase):
             self.assertEqual(file_run["calibration"]["file_path"], "notes/brief.txt")
             self.assertIn("notes/brief.txt", LocalTools.paths)
             manifest = json.loads((out / "manifest.json").read_text())
-            self.assertEqual(manifest["calibration"]["source_commit"], "fixture-commit")
+            self.assertEqual(manifest["calibration"]["source_commit"], "d" * 40)
+            self.assertEqual(manifest["calibration"]["source_provenance"]["source_kind"],
+                             "git_checkout")
             self.assertTrue(manifest["calibration"]["artifact_sha256"]["manifest.json"])
             self.assertEqual(manifest["effective_mode_plans"]["adaptive-padding"]["urls"], padding)
 

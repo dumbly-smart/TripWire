@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -17,9 +18,116 @@ seed_spec = importlib.util.spec_from_file_location(
     'nocloud_seed', Path(__file__).resolve().parents[1] / 'scripts/nocloud_seed.py')
 seed_iso = importlib.util.module_from_spec(seed_spec)
 seed_spec.loader.exec_module(seed_iso)
+verify_spec = importlib.util.spec_from_file_location('verify_source_archive', Path(__file__).resolve().parents[1] / 'scripts/verify_source_archive.py')
+verify_archive = importlib.util.module_from_spec(verify_spec)
+verify_spec.loader.exec_module(verify_archive)
+ARCHIVE_COMMIT = 'a' * 40
+
+
+def open_pax_archive(path, commit=ARCHIVE_COMMIT):
+    return tarfile.open(path, 'w', format=tarfile.PAX_FORMAT,
+                        pax_headers={'comment': commit})
 
 
 class ImageVerificationTests(unittest.TestCase):
+    def test_archive_accepts_one_git_directory_slash_and_rejects_noncanonical_names(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'repo.tar'
+            for name, kind in (('dir/', tarfile.DIRTYPE), ('./file', tarfile.REGTYPE),
+                               ('file//', tarfile.REGTYPE), ('file///', tarfile.REGTYPE)):
+                with self.subTest(name=name):
+                    archive = root
+                    with open_pax_archive(archive) as tar:
+                        info = tarfile.TarInfo(name); info.type = kind
+                        if kind == tarfile.REGTYPE:
+                            info.size = 1
+                            tar.addfile(info, io.BytesIO(b'x'))
+                        else:
+                            tar.addfile(info)
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    if name == 'dir/':
+                        checked_digest, members = verify_archive.inspect_source_archive(
+                            archive, 'a' * 40, digest)
+                        self.assertEqual(checked_digest, digest)
+                        self.assertIn('dir', members)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'noncanonical|unsafe'):
+                            verify_archive.inspect_source_archive(archive, 'a' * 40, digest)
+
+    def test_archive_identity_tree_digest_tracked_data_and_runtime_data(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'tree'; root.mkdir()
+            (root / 'tracked.py').write_text('ok')
+            (root / 'data').mkdir(); (root / 'data' / '.gitkeep').write_text('')
+            (root / 'data' / 'phase1-smoke.jsonl').write_text('{}\n')
+            (root / 'data' / 'runtime.json').write_text('keep')
+            archive = Path(directory) / 'repo.tar'
+            with open_pax_archive(archive) as tar:
+                for name, data, mode in [('tracked.py', b'ok', 0o644), ('data/.gitkeep', b'', 0o644),
+                                         ('data/phase1-smoke.jsonl', b'{}\n', 0o644)]:
+                    info = tarfile.TarInfo(name); info.size = len(data); info.mode = mode
+                    tar.addfile(info, io.BytesIO(data))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            result = verify_archive.verify_source_archive(archive, root, 'a' * 40, digest)
+            self.assertEqual(result['source_commit'], 'a' * 40)
+            with self.assertRaisesRegex(ValueError, 'PAX commit'):
+                verify_archive.verify_source_archive(archive, root, 'c' * 40, digest)
+            (root / 'tracked.py').chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'mismatch'):
+                verify_archive.verify_source_archive(archive, root, 'a' * 40, digest)
+            (root / 'tracked.py').chmod(0o644)
+            for commit in ('bad', 'A' * 40):
+                with self.assertRaisesRegex(ValueError, 'commit'):
+                    verify_archive.verify_source_archive(archive, root, commit, digest)
+            (root / 'tracked.py').write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'mismatch'):
+                verify_archive.verify_source_archive(archive, root, 'a' * 40, digest)
+            (root / 'tracked.py').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                verify_archive.verify_source_archive(archive, root, 'a' * 40, digest)
+
+    def test_archive_verification_rejects_unsafe_tar_path(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'repo.tar'
+            with open_pax_archive(archive) as tar:
+                info = tarfile.TarInfo('../escape'); info.size = 1; tar.addfile(info, io.BytesIO(b'x'))
+            with self.assertRaisesRegex(ValueError, 'unsafe'):
+                verify_archive.verify_source_archive(archive, Path(directory), 'a' * 40,
+                    hashlib.sha256(archive.read_bytes()).hexdigest())
+
+    def test_archive_rejects_modified_symlink_target_and_extra_source_file(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'tree'; root.mkdir()
+            (root / 'target').write_text('x')
+            (root / 'link').symlink_to('target//child')
+            archive = Path(directory) / 'repo.tar'
+            with open_pax_archive(archive, 'b' * 40) as tar:
+                data = b'x'; info = tarfile.TarInfo('target'); info.size = 1; tar.addfile(info, io.BytesIO(data))
+                link = tarfile.TarInfo('link'); link.type = tarfile.SYMTYPE; link.mode = 0o777
+                link.linkname = 'target//child'; tar.addfile(link)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            self.assertTrue(verify_archive.verify_source_archive(archive, root, 'b' * 40, digest)['clean_source_tree'])
+            (root / 'link').unlink(); (root / 'link').symlink_to('../outside')
+            with self.assertRaisesRegex(ValueError, 'mismatch'):
+                verify_archive.verify_source_archive(archive, root, 'b' * 40, digest)
+            (root / 'link').unlink(); (root / 'link').symlink_to('target//child'); (root / 'extra.py').write_text('x')
+            with self.assertRaisesRegex(ValueError, 'unexpected'):
+                verify_archive.verify_source_archive(archive, root, 'b' * 40, digest)
+
+    def test_archive_rejects_duplicate_tar_path(self):
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'repo.tar'
+            with open_pax_archive(archive) as tar:
+                for _ in range(2):
+                    info = tarfile.TarInfo('x.py'); info.size = 1; tar.addfile(info, io.BytesIO(b'x'))
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                verify_archive.verify_source_archive(archive, Path(directory), 'a' * 40, hashlib.sha256(archive.read_bytes()).hexdigest())
+
     def test_nocloud_seed_iso_has_cidata_label_and_both_required_files(self):
         user_data = '#cloud-config\n{}\n'
         with tempfile.TemporaryDirectory() as directory:
@@ -74,7 +182,18 @@ class ImageVerificationTests(unittest.TestCase):
 
         self.assertIn('systemctl disable --now tripwire-phase0.service || true',
                       config['bootcmd'][0][2])
-        self.assertIn('tar -xf /root/repo.tar', config['runcmd'][0][2])
+
+    def test_acceptor_checks_source_before_extract_and_collects_failures(self):
+        source = (Path(__file__).resolve().parents[1] / 'scripts/run_phase0_vm.py').read_text()
+        config = vm.cloud_init_config([])
+        self.assertLess(source.index('--archive-only --output /root/source-verification-preflight.json'),
+                        source.index('tar --same-permissions -xf /root/repo.tar -C /opt/tripwire'))
+        self.assertLess(source.index('tar --same-permissions -xf /root/repo.tar -C /opt/tripwire'),
+                        source.index('python3 /root/verify_source_archive.py /root/repo.tar /opt/tripwire'))
+        self.assertIn('python3 - "$status" "$source_verified" <<\'RESULT\'', source)
+        self.assertIn("ARTIFACT_PATHS = {'source-verification.log': '/root/source-verification.log'}", source)
+        self.assertIn("'/root/repo.tar'", config['runcmd'][0][2])
+        self.assertNotIn('tar -xf /root/repo.tar', config['runcmd'][0][2])
         self.assertLess(list(config).index('bootcmd'), list(config).index('runcmd'))
 
     def test_cloud_init_bootstrap_can_enable_only_guest_swap(self):

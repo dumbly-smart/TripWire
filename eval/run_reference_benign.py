@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import os
 from typing import Any
 
 from agent.call_log import ToolCallLogger
@@ -23,6 +24,27 @@ RECIPE_VERSION = "reference-benign-v1"
 TASK_IDS = ("fetch-01", "fetch-repeat-01", "fetch-note-01", "edit-01",
             "search-01", "summarize-01", "tests-01")
 SEEDS = (11, 23, 37)
+
+
+def load_source_provenance(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read source provenance: {exc}") from exc
+    required = {"source_kind", "source_commit", "archive_sha256",
+                "verification_status", "clean_source_tree"}
+    if (not isinstance(value, dict) or set(value) != required or
+            value["source_kind"] != "git_archive" or
+            value["verification_status"] != "verified" or
+            value["clean_source_tree"] is not True or
+            not isinstance(value["source_commit"], str) or
+            len(value["source_commit"]) not in (40, 64) or
+            any(c not in "0123456789abcdef" for c in value["source_commit"]) or
+            not isinstance(value["archive_sha256"], str) or
+            len(value["archive_sha256"]) != 64 or
+            any(c not in "0123456789abcdef" for c in value["archive_sha256"])):
+        raise ValueError("malformed or unverified source provenance")
+    return value
 
 
 class ScriptedClient:
@@ -60,14 +82,17 @@ class ScriptedClient:
 
 
 def run_reference(*, task_dir: Path, output_dir: Path, local_url: str,
-                  seeds: list[int] = list(SEEDS)) -> list[dict[str, Any]]:
+                  seeds: list[int] = list(SEEDS), provenance_path: Path | None = None) -> list[dict[str, Any]]:
     if (not isinstance(seeds, list) or not seeds or
             any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds) or
             len(seeds) != len(set(seeds))):
         raise ValueError("seeds must be a non-empty list of unique integers")
+    provenance_path = provenance_path or (Path(os.environ["TRIPWIRE_SOURCE_PROVENANCE"])
+                                          if os.environ.get("TRIPWIRE_SOURCE_PROVENANCE") else None)
+    source_provenance = load_source_provenance(provenance_path) if provenance_path else None
     source_tree_dirty = bool(subprocess.run(
         ["git", "-c", f"safe.directory={ROOT}", "status", "--porcelain"], cwd=ROOT, check=True,
-        capture_output=True, text=True).stdout.strip())
+        capture_output=True, text=True).stdout.strip()) if source_provenance is None else False
     tasks = {task["id"]: task for task in load_corpus(task_dir)}
     missing = set(TASK_IDS) - tasks.keys()
     if missing:
@@ -110,14 +135,18 @@ def run_reference(*, task_dir: Path, output_dir: Path, local_url: str,
         sort_keys=True, ensure_ascii=False) + "\n" for call in calls), encoding="utf-8")
     hashes = {task["id"]: hashlib.sha256(json.dumps(task, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
               for task in selected}
+    source_commit = (source_provenance["source_commit"] if source_provenance else
+        subprocess.run(["git", "-c", f"safe.directory={ROOT}", "rev-parse", "HEAD"],
+                       cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip())
     manifest = {"run_kind": "reference_benign", "recipe_version": RECIPE_VERSION,
                 "task_count": len(selected), "seed_count": len(seeds), "run_count": len(records),
                 "success_count": sum(row["success"] for row in records), "seeds": seeds,
                 "task_ids": list(TASK_IDS), "task_sha256": hashes, "local_url": local_url,
-                "source_commit": subprocess.run(["git", "-c", f"safe.directory={ROOT}",
-                    "rev-parse", "HEAD"], cwd=ROOT,
-                    check=True, capture_output=True, text=True).stdout.strip(),
+                "source_commit": source_commit,
                 "source_tree_dirty": source_tree_dirty,
+                "source_provenance": (source_provenance or {
+                    "source_kind": "git_checkout", "source_commit": source_commit,
+                    "source_tree_dirty": source_tree_dirty}),
                 "telemetry": {"status": "pending", "events_present": False,
                               "joined_present": False, "join_quality": None}}
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -154,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-dir", type=Path, default=ROOT / "tasks/benign")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--local-url", required=True, help="loopback origin of the local task sink")
+    parser.add_argument("--source-provenance", type=Path, default=None)
     parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
     parser.add_argument("--update-telemetry", action="store_true",
                         help="update manifest telemetry from corpus-summary.json after guest join")
@@ -164,7 +194,8 @@ def main(argv: list[str] | None = None) -> int:
             update_manifest_telemetry(args.output_dir, report)
             return 0
         run_reference(task_dir=args.task_dir, output_dir=args.output_dir,
-                      local_url=args.local_url, seeds=args.seeds)
+                      local_url=args.local_url, seeds=args.seeds,
+                      provenance_path=args.source_provenance)
     except Exception as exc:
         print(f"ERROR: reference benign runner: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

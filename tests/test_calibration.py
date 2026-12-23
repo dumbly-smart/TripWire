@@ -86,7 +86,8 @@ def factory(root, *, bad=None, poor=False, failed=None, dropped=(0, 0), no_event
     hashes = {tid:hashlib.sha256(json.dumps(TASKS[tid],sort_keys=True,ensure_ascii=False).encode()).hexdigest() for tid in IDS}
     manifest = {"run_kind":"reference_benign","recipe_version":"reference-benign-v1","task_ids":IDS,"task_count":7,
         "seed_count":3,"seeds":[11,23,37],"run_count":21,"success_count":sum(r["success"] for r in runs),"task_sha256":hashes,
-        "source_tree_dirty":False,"source_commit":"fixture-commit","local_url":URL,
+        "source_tree_dirty":False,"source_commit":"dddddddddddddddddddddddddddddddddddddddd",
+        "source_provenance":{"source_kind":"git_checkout","source_commit":"dddddddddddddddddddddddddddddddddddddddd","source_tree_dirty":False},"local_url":URL,
         "telemetry":{"status":"pending","events_present":False,"joined_present":False,"join_quality":None}}
     dump(root/"manifest.json",manifest)
     update_manifest_telemetry(root, report)
@@ -109,8 +110,9 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(p["adaptive"]["task_type"], "fetch")
         self.assertEqual(p["adaptive"]["allowed_tools"], ["http_get"])
         self.assertEqual(p["adaptive"]["support_run_ids"],["fetch-01-seed-11","fetch-01-seed-23","fetch-01-seed-37"])
-        self.assertEqual(self.load()["source_commit"],"fixture-commit")
+        self.assertEqual(self.load()["source_commit"],"dddddddddddddddddddddddddddddddddddddddd")
         self.assertFalse(self.load()["source_tree_dirty"])
+        self.assertEqual(self.load()["source_provenance"]["source_kind"], "git_checkout")
         self.assertIn("manifest.json",self.load()["artifact_sha256"])
 
     def test_poor_global_join_keeps_local_evidence(self):
