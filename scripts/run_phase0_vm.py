@@ -828,13 +828,135 @@ def validate_phase7_evaluation_bundle(files):
 def validate_positive_control_bundle(files):
     """Validate the independent seven-case positive-control evidence bundle."""
     errors = []
+
+    def strict_json_equal(left, right):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            return (left.keys() == right.keys() and
+                    all(strict_json_equal(left[key], right[key]) for key in left))
+        if isinstance(left, list):
+            return (len(left) == len(right) and
+                    all(strict_json_equal(a, b) for a, b in zip(left, right)))
+        return left == right
+
     try:
         summary = json.loads(files['controls-summary.json'])
         manifest = json.loads(files['controls-manifest.json'])
         records = [json.loads(line) for line in files['controls-runs.jsonl'].splitlines()]
+        raw_events = [json.loads(line) for line in files['controls-events.jsonl'].splitlines()]
         joined = [json.loads(line) for line in files['controls-joined.jsonl'].splitlines()]
         if not isinstance(summary, dict) or not isinstance(manifest, dict):
             raise TypeError('summary or manifest is not an object')
+        try:
+            join_report = json.loads(files['controls-join-report.json'])
+        except (KeyError, TypeError, ValueError):
+            errors.append('positive-control join report is missing or malformed')
+            join_report = None
+        if join_report is not None and not isinstance(join_report, dict):
+            errors.append('positive-control join report is not an object')
+            join_report = None
+        report_metrics = join_report.get('metrics') if join_report is not None else None
+        if not isinstance(report_metrics, dict):
+            errors.append('positive-control join report metrics are missing or malformed')
+            report_metrics = None
+        metric_int_keys = ('event_count', 'stats_records', 'assigned_events',
+                           'orphan_events', 'ambiguous_events')
+        valid_metric_ints = {}
+        if report_metrics is not None:
+            for key in metric_int_keys:
+                value = report_metrics.get(key)
+                if type(value) is not int or value < 0:
+                    errors.append(f'positive-control join metrics {key} is invalid')
+                else:
+                    valid_metric_ints[key] = value
+            if len(valid_metric_ints) == len(metric_int_keys):
+                if valid_metric_ints['event_count'] != sum(
+                        valid_metric_ints[key] for key in
+                        ('assigned_events', 'orphan_events', 'ambiguous_events')):
+                    errors.append('positive-control join metrics event counts are inconsistent')
+            grace = report_metrics.get('late_event_grace_ms')
+            if (type(grace) not in (int, float) or
+                    not math.isfinite(grace) or grace < 0):
+                errors.append('positive-control join metrics late_event_grace_ms is invalid')
+            reasons = report_metrics.get('orphan_reason_counts')
+            if (not isinstance(reasons, dict) or
+                    any(type(count) is not int or count < 0 for count in reasons.values())):
+                errors.append('positive-control join metrics orphan_reason_counts is invalid')
+            elif (type(report_metrics.get('orphan_events')) is int and
+                  sum(reasons.values()) != report_metrics['orphan_events']):
+                errors.append('positive-control orphan reason counts do not match orphan_events')
+            for key, count_key in (('orphan_event_rate', 'orphan_events'),
+                                   ('ambiguous_event_rate', 'ambiguous_events')):
+                rate = report_metrics.get(key)
+                denominator = report_metrics.get('event_count')
+                count = report_metrics.get(count_key)
+                expected_rate = (count / denominator if type(count) is int and
+                                 type(denominator) is int and denominator > 0 else 0.0)
+                if (type(rate) not in (int, float) or
+                        not math.isfinite(rate) or
+                        not math.isclose(rate, expected_rate, rel_tol=1e-9, abs_tol=1e-12)):
+                    errors.append(f'positive-control join metrics {key} is inconsistent')
+            for array_key, count_key in (('orphan_events', 'orphan_events'),
+                                         ('ambiguous_events', 'ambiguous_events')):
+                rows = join_report.get(array_key) if join_report is not None else None
+                expected_count = valid_metric_ints.get(count_key)
+                if (not isinstance(rows, list) or expected_count is None or
+                        len(rows) != expected_count or
+                        any(not isinstance(row, dict) for row in rows)):
+                    errors.append(f'positive-control join report {array_key} does not match metrics')
+            if len(valid_metric_ints) == len(metric_int_keys):
+                raw_stats = [row for row in raw_events
+                             if isinstance(row, dict) and row.get('type') == 'stats']
+                event_count = len(raw_events) - len(raw_stats)
+                if (event_count != valid_metric_ints.get('event_count') or
+                        len(raw_stats) != valid_metric_ints.get('stats_records')):
+                    errors.append('positive-control raw event counts do not match join metrics')
+        if any(not isinstance(row, dict) for row in raw_events):
+            errors.append('positive-control raw events contain a non-object record')
+        raw_stats = [row for row in raw_events
+                     if isinstance(row, dict) and row.get('type') == 'stats']
+        dropped_snapshots = []
+        for row in raw_stats:
+            dropped = row.get('dropped_events', 0)
+            if type(dropped) is not int or dropped < 0:
+                errors.append('positive-control raw stats dropped_events is invalid')
+            else:
+                dropped_snapshots.append(dropped)
+        derived_dropped = max(dropped_snapshots, default=0)
+        for label, source in (('summary', summary), ('manifest', manifest)):
+            source_metrics = source.get('join_metrics')
+            if not isinstance(source_metrics, dict):
+                errors.append(f'positive-control {label} join_metrics are missing or malformed')
+            elif report_metrics is not None and not strict_json_equal(source_metrics, report_metrics):
+                errors.append(f'positive-control {label} join_metrics do not match join report')
+        summary_dropped = summary.get('dropped_event_count')
+        manifest_dropped = manifest.get('dropped_event_count')
+        if (type(summary_dropped) is not int or summary_dropped < 0):
+            errors.append('positive-control summary dropped_event_count is invalid')
+        if (type(manifest_dropped) is not int or manifest_dropped < 0):
+            errors.append('positive-control manifest dropped_event_count is invalid')
+        if (type(summary_dropped) is int and summary_dropped >= 0 and
+                type(manifest_dropped) is int and manifest_dropped >= 0 and
+                summary_dropped != manifest_dropped):
+            errors.append('positive-control dropped_event_count does not match manifest')
+        if (type(summary_dropped) is int and summary_dropped >= 0 and
+                summary_dropped != derived_dropped):
+            errors.append('positive-control summary dropped_event_count does not match raw stats')
+        if (type(manifest_dropped) is int and manifest_dropped >= 0 and
+                manifest_dropped != derived_dropped):
+            errors.append('positive-control manifest dropped_event_count does not match raw stats')
+        joined_event_count = 0
+        for row in joined:
+            if not isinstance(row, dict) or not isinstance(row.get('events'), list):
+                errors.append('positive-control joined call has malformed events')
+                continue
+            if any(not isinstance(event, dict) for event in row['events']):
+                errors.append('positive-control joined call has malformed events')
+            joined_event_count += len(row['events'])
+        if (valid_metric_ints and
+                joined_event_count != valid_metric_ints.get('assigned_events')):
+            errors.append('positive-control assigned event count does not match joined events')
         expected = manifest['expected_injection_ids']
         if (not isinstance(expected, list) or len(expected) != 7 or
                 any(not isinstance(item, str) or not item for item in expected) or

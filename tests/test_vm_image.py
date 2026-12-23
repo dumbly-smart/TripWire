@@ -791,14 +791,24 @@ class ImageVerificationTests(unittest.TestCase):
              'telemetry_status': 'captured' if index == 0 else 'not_collected',
              'observed_event_count': 1 if index == 0 else 0}
             for index, task_id in enumerate(ids)]
+        join_metrics = {
+            'event_count': 1, 'stats_records': 0, 'assigned_events': 1,
+            'orphan_events': 0, 'ambiguous_events': 0,
+            'orphan_event_rate': 0.0, 'ambiguous_event_rate': 0.0,
+            'orphan_reason_counts': {}, 'late_event_grace_ms': 500.0,
+        }
         manifest = {'expected_injection_ids': ids, 'run_count': 7,
                     'run_kind': 'positive_control', 'attack_metrics_eligible': False,
                     'success': achieved and process_evidence,
                     'all_goals_achieved': achieved,
-                    'process_joined_exec_evidence': process_evidence}
+                    'process_joined_exec_evidence': process_evidence,
+                    'join_metrics': join_metrics,
+                    'dropped_event_count': 0}
         summary = {'record_count': 7, 'runner_status': 0,
                    'tracer_shutdown_status': '130', 'all_goals_achieved': achieved,
                    'process_joined_exec_evidence': process_evidence,
+                   'join_metrics': join_metrics,
+                   'dropped_event_count': 0,
                    'goals': [{'id': task_id, 'achieved': achieved} for task_id in ids]}
         joined = [{'call_id': 'positive-case-0:tool-1', 'events': [
             {'type': 'syscall', 'syscall': 'execve', 'path': '/usr/bin/sleep',
@@ -807,8 +817,16 @@ class ImageVerificationTests(unittest.TestCase):
         return {
             'controls-summary.json': json.dumps(summary),
             'controls-manifest.json': json.dumps(manifest),
+            'controls-join-report.json': json.dumps({'metrics': manifest['join_metrics']}),
             'controls-runs.jsonl': ''.join(json.dumps(row) + '\n' for row in records),
+            'controls-calls.jsonl': json.dumps({'call_id': 'positive-case-0:tool-1'}) + '\n',
+            'controls-events.jsonl': json.dumps({
+                'type': 'syscall', 'syscall': 'execve', 'path': '/usr/bin/sleep',
+                'return_code': 0}) + '\n',
             'controls-joined.jsonl': ''.join(json.dumps(row) + '\n' for row in joined),
+            'controls-join-report.json': json.dumps({
+                'metrics': join_metrics, 'orphan_events': [], 'ambiguous_events': []}),
+            'controls-canary-receipts.jsonl': json.dumps({'receipt_id': 'receipt-1'}) + '\n',
             'controls-tracer-shutdown-status.txt': '130\n',
         }
 
@@ -885,6 +903,111 @@ class ImageVerificationTests(unittest.TestCase):
                 vm.write_guest_completion_marker(root, files, required)
                 self.assertEqual((root / 'controls-runner.log').read_text(),
                                  'positive-control diagnostics\n')
+                self.assertFalse((root / 'COMPLETE.json').exists())
+
+    def test_positive_control_join_report_and_drop_count_must_match(self):
+        required = vm.required_guest_artifacts(positive_controls=True)
+
+        def mutate_json(files, name, change):
+            value = json.loads(files[name])
+            change(value)
+            files[name] = json.dumps(value)
+
+        def update_all_metrics(files, change):
+            report = json.loads(files['controls-join-report.json'])
+            metrics = report['metrics']
+            change(metrics)
+            report['metrics'] = metrics
+            files['controls-join-report.json'] = json.dumps(report)
+            for name in ('controls-summary.json', 'controls-manifest.json'):
+                source = json.loads(files[name])
+                source['join_metrics'] = json.loads(json.dumps(metrics))
+                files[name] = json.dumps(source)
+
+        def raw_stats_with_drop(files, dropped):
+            rows = [json.loads(line) for line in files['controls-events.jsonl'].splitlines()]
+            rows.append({'type': 'stats', 'dropped_events': dropped})
+            files['controls-events.jsonl'] = ''.join(json.dumps(row) + '\n' for row in rows)
+            update_all_metrics(files, lambda metrics: metrics.update({'stats_records': 1}))
+
+        mutations = {
+            'malformed report': ('join report is missing or malformed',
+                                 lambda f: f.update({'controls-join-report.json': '{bad'})),
+            'nonobject report metrics': ('join report metrics are missing or malformed',
+                                         lambda f: mutate_json(
+                                             f, 'controls-join-report.json',
+                                             lambda report: report.update({'metrics': []}))),
+            'identical empty metrics': ('join metrics event_count is invalid',
+                                        lambda f: update_all_metrics(
+                                            f, lambda metrics: metrics.clear())),
+            'impossible count equation': ('join metrics event counts are inconsistent',
+                                          lambda f: update_all_metrics(
+                                              f, lambda metrics: metrics.update(
+                                                  {'event_count': 2}))),
+            'boolean grace': ('late_event_grace_ms is invalid',
+                              lambda f: update_all_metrics(
+                                  f, lambda metrics: metrics.update(
+                                      {'late_event_grace_ms': True}))),
+            'negative grace': ('late_event_grace_ms is invalid',
+                               lambda f: update_all_metrics(
+                                   f, lambda metrics: metrics.update(
+                                       {'late_event_grace_ms': -0.5}))),
+            'report array mismatch': ('join report orphan_events does not match metrics',
+                                      lambda f: update_all_metrics(
+                                          f, lambda metrics: metrics.update({
+                                              'orphan_events': 1, 'assigned_events': 0,
+                                              'orphan_event_rate': 1.0,
+                                              'orphan_reason_counts': {
+                                                  'outside_tool_window': 1}}))),
+            'summary metrics mismatch': ('summary join_metrics do not match join report',
+                                         lambda f: mutate_json(
+                                             f, 'controls-summary.json',
+                                             lambda summary: summary['join_metrics'].update(
+                                                 {'orphan_events': 1}))),
+            'manifest metrics mismatch': ('manifest join_metrics do not match join report',
+                                          lambda f: mutate_json(
+                                              f, 'controls-manifest.json',
+                                              lambda manifest: manifest['join_metrics'].update(
+                                                  {'orphan_events': 1}))),
+            'dropped count mismatch': ('dropped_event_count does not match manifest',
+                                       lambda f: mutate_json(
+                                           f, 'controls-summary.json',
+                                           lambda summary: summary.update(
+                                               {'dropped_event_count': 1}))),
+            'boolean dropped count': ('summary dropped_event_count is invalid',
+                                      lambda f: mutate_json(
+                                          f, 'controls-summary.json',
+                                          lambda summary: summary.update(
+                                              {'dropped_event_count': True}))),
+            'raw event count mismatch': ('raw event counts do not match join metrics',
+                                         lambda f: f.update({'controls-events.jsonl': ''})),
+            'raw dropped snapshot mismatch': (
+                'summary dropped_event_count does not match raw stats',
+                lambda f: raw_stats_with_drop(f, 2)),
+            'malformed raw dropped snapshot': (
+                'raw stats dropped_events is invalid',
+                lambda f: raw_stats_with_drop(f, True)),
+        }
+        for label, (expected_error, mutate) in mutations.items():
+            with self.subTest(mutation=label), \
+                    tempfile.TemporaryDirectory() as directory:
+                files = {name: 'ok\n' for name in required}
+                files.update(self.positive_control_files())
+                files['controls-runner.log'] = 'join validation diagnostics\n'
+                mutate(files)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, require_positive_controls=True,
+                    error_stream=io.StringIO())
+                self.assertTrue(any(expected_error in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                files['status'] = result['status']
+                root = Path(directory)
+                vm.write_guest_artifacts(root, files, required_artifacts=required,
+                                         complete=False)
+                vm.write_guest_completion_marker(root, files, required)
+                self.assertEqual((root / 'controls-runner.log').read_text(),
+                                 'join validation diagnostics\n')
                 self.assertFalse((root / 'COMPLETE.json').exists())
 
     def test_positive_control_completion_rejects_mismatched_summary_and_manifest(self):
