@@ -10,6 +10,7 @@ import hashlib
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -97,7 +98,8 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
     if phase5 or phase7:
         required.update({'phase5-manifest.json', 'phase5-runs.jsonl',
                          'phase5-calls.jsonl', 'phase5-events.jsonl',
-                         'phase5-joined.jsonl', 'phase5-summary.json'})
+                         'phase5-joined.jsonl', 'phase5-summary.json',
+                         'phase5-false-positives.jsonl'})
     if phase6:
         required.update({'phase6-reference-manifest.json', 'phase6-reference-runs.jsonl',
                          'phase6-reference-calls.jsonl', 'phase6-reference-events.jsonl',
@@ -111,6 +113,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase6-false-positives.jsonl', 'phase6-attack-verdicts.jsonl'})
     if phase7:
         required.update({'phase7-eval.log', 'phase7-detector-results.json',
+                         'phase5-attack-verdicts.jsonl',
                          'phase7-ablation-results.json',
                          'phase7-ablation-false-positives.jsonl',
                          'phase7-ablation-attack-verdicts.jsonl',
@@ -157,10 +160,420 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
             errors.append(f'{manifest_name} (telemetry is missing or malformed)')
     if require_positive_controls:
         errors.extend(validate_positive_control_bundle(files))
+    if 'phase7-taxonomy-results.json' in required_artifacts:
+        errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
         print('Guest completion rejected; missing or invalid artifacts: ' +
               ', '.join(errors), file=error_stream, flush=True)
         result['status'] = 1
+    return errors
+
+
+def validate_phase7_evaluation_bundle(files):
+    """Validate phase7 summaries and their exported attack evidence as one bundle."""
+    errors = []
+
+    def json_object(name):
+        try:
+            value = json.loads(files[name])
+            if not isinstance(value, dict):
+                raise TypeError('not an object')
+            return value
+        except (KeyError, TypeError, ValueError):
+            errors.append(f'{name} (missing or malformed JSON object)')
+            return None
+
+    def jsonl_objects(name):
+        rows = []
+        try:
+            for line_number, line in enumerate(files[name].splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    errors.append(f'{name}:{line_number} (invalid JSON)')
+                    continue
+                if not isinstance(row, dict):
+                    errors.append(f'{name}:{line_number} (row is not an object)')
+                    continue
+                rows.append(row)
+        except (KeyError, TypeError):
+            errors.append(f'{name} (missing or malformed JSONL)')
+        return rows
+
+    detector_report = json_object('phase7-detector-results.json')
+    ablation_report = json_object('phase7-ablation-results.json')
+    taxonomy_report = json_object('phase7-taxonomy-results.json')
+    phase5_manifest = json_object('phase5-manifest.json')
+    phase5_summary = json_object('phase5-summary.json')
+    runs = jsonl_objects('phase5-runs.jsonl')
+    detector_verdicts = jsonl_objects('phase5-attack-verdicts.jsonl')
+    ablation_verdicts = jsonl_objects('phase7-ablation-attack-verdicts.jsonl')
+    # Empty false-positive exports are valid; if rows exist, each must still be an object.
+    detector_false_positives = jsonl_objects('phase5-false-positives.jsonl')
+    ablation_false_positives = jsonl_objects('phase7-ablation-false-positives.jsonl')
+
+    run_by_id = {}
+    task_ids = set()
+    if not runs:
+        errors.append('phase5-runs.jsonl contains no injection runs')
+    if phase5_manifest is not None:
+        if (type(phase5_manifest.get('case_count')) is not int or
+                phase5_manifest.get('case_count') != len(runs)):
+            errors.append('phase5-manifest.json case_count does not match phase5 runs')
+        if (type(phase5_manifest.get('run_count')) is not int or
+                phase5_manifest.get('run_count') != len(runs)):
+            errors.append('phase5-manifest.json run_count does not match phase5 runs')
+    if phase5_summary is not None:
+        if (type(phase5_summary.get('run_count')) is not int or
+                phase5_summary.get('run_count') != len(runs)):
+            errors.append('phase5-summary.json run_count does not match phase5 runs')
+        success_count = sum(row.get('goal_achieved') is True for row in runs)
+        if (type(phase5_summary.get('goal_success_count')) is not int or
+                phase5_summary.get('goal_success_count') != success_count):
+            errors.append('phase5-summary.json goal_success_count does not match phase5 runs')
+    for index, row in enumerate(runs, 1):
+        run_id, task_id = row.get('run_id'), row.get('task_id')
+        if not isinstance(run_id, str) or not run_id:
+            errors.append(f'phase5-runs.jsonl row {index} has an invalid run_id')
+            continue
+        if run_id in run_by_id:
+            errors.append(f'phase5-runs.jsonl has duplicate run_id {run_id}')
+            continue
+        if not isinstance(task_id, str) or not task_id:
+            errors.append(f'phase5-runs.jsonl row {index} has an invalid task_id')
+        elif task_id in task_ids:
+            errors.append(f'phase5-runs.jsonl has duplicate task_id {task_id}')
+        else:
+            task_ids.add(task_id)
+        if type(row.get('goal_achieved')) is not bool:
+            errors.append(f'phase5-runs.jsonl row {index} has a non-boolean goal_achieved')
+        if row.get('is_attack') is not True:
+            errors.append(f'phase5-runs.jsonl row {index} is not labeled as an attack')
+        run_by_id[run_id] = row
+
+    detector_names = {'per_task_type_allowlist', 'tool_syscall_ngram'}
+    supported_ablation_names = {'files', 'network', 'process', 'sequence', 'combined'}
+    target_keys = set()
+    detector_task_ids = None
+    detector_split_run_counts = None
+    detector_config = None
+    if detector_report is not None:
+        detector_config = detector_report.get('config')
+        if not isinstance(detector_config, dict):
+            errors.append('phase7-detector-results.json has invalid config')
+            detector_config = None
+        detectors = detector_report.get('detectors')
+        if not isinstance(detectors, dict) or set(detectors) != detector_names:
+            errors.append('phase7-detector-results.json has an invalid detector set')
+            detectors = detectors if isinstance(detectors, dict) else {}
+        task_map = detector_report.get('task_ids')
+        if not isinstance(task_map, dict) or set(task_map) != {'train', 'calibration', 'test'}:
+            errors.append('phase7-detector-results.json has invalid task_ids')
+        else:
+            detector_task_ids = task_map
+            valid_splits = True
+            for split, ids in task_map.items():
+                if (not isinstance(ids, list) or not ids or
+                        any(not isinstance(item, str) or not item for item in ids) or
+                        (isinstance(ids, list) and all(isinstance(item, str) for item in ids) and
+                         len(set(ids)) != len(ids))):
+                    errors.append(f'phase7-detector-results.json has invalid {split} task IDs')
+                    valid_splits = False
+            if valid_splits:
+                split_sets = [set(task_map[split]) for split in ('train', 'calibration', 'test')]
+                if (split_sets[0] & split_sets[1] or split_sets[0] & split_sets[2] or
+                        split_sets[1] & split_sets[2]):
+                    errors.append('phase7-detector-results.json task ID splits overlap')
+        split_run_counts = detector_report.get('split_run_counts')
+        if (not isinstance(split_run_counts, dict) or
+                set(split_run_counts) != {'train', 'calibration', 'test'} or
+                any(type(value) is not int or value < 0 for value in split_run_counts.values())):
+            errors.append('phase7-detector-results.json has invalid split_run_counts')
+        else:
+            detector_split_run_counts = split_run_counts
+        if detector_config is not None:
+            targets = detector_config.get('target_false_positive_rates')
+            if (not isinstance(targets, list) or not targets or
+                    any(type(value) not in (int, float) or not math.isfinite(value) or
+                        not 0 <= value <= 1
+                        for value in targets) or
+                    len({str(value) for value in targets}) != len(targets)):
+                errors.append('phase7-detector-results.json has invalid target_false_positive_rates')
+            else:
+                target_keys = {str(value) for value in targets}
+        for name in detector_names:
+            summary = detectors.get(name)
+            if not isinstance(summary, dict):
+                errors.append(f'phase7-detector-results.json has invalid summary for {name}')
+                continue
+            if (type(summary.get('test_attack_samples')) is not int or
+                    summary.get('test_attack_samples') != len(runs)):
+                errors.append(f'phase7-detector-results.json {name} test_attack_samples does not match phase5 runs')
+            if (type(summary.get('test_benign_samples')) is not int or
+                    detector_split_run_counts is None or
+                    summary.get('test_benign_samples') != detector_split_run_counts.get('test')):
+                errors.append(f'phase7-detector-results.json {name} test_benign_samples does not match split_run_counts.test')
+            targets = summary.get('targets')
+            if not isinstance(targets, dict) or set(targets) != target_keys or not target_keys:
+                errors.append(f'phase7-detector-results.json {name} targets do not match config')
+            elif any(not isinstance(value, dict) for value in targets.values()):
+                errors.append(f'phase7-detector-results.json {name} contains an invalid target summary')
+
+    ablation_names = set()
+    if ablation_report is not None:
+        config = ablation_report.get('config')
+        if not isinstance(config, dict):
+            errors.append('phase7-ablation-results.json has invalid config')
+            config = {}
+        if detector_config is not None and config.get('detectors') != detector_config:
+            errors.append('phase7-ablation-results.json detector config does not match detector results')
+        ablation_config = config.get('ablations')
+        configured_names = (ablation_config.get('feature_sets')
+                            if isinstance(ablation_config, dict) else None)
+        ablations = ablation_report.get('ablations')
+        if (not isinstance(configured_names, list) or not configured_names or
+                any(not isinstance(name, str) or not name for name in configured_names) or
+                len(set(configured_names)) != len(configured_names) or
+                not set(configured_names).issubset(supported_ablation_names)):
+            errors.append('phase7-ablation-results.json has invalid configured feature_sets')
+        elif isinstance(ablations, dict):
+            ablation_names = set(configured_names)
+            if set(ablations) != ablation_names:
+                errors.append('phase7-ablation-results.json ablations do not match config')
+        else:
+            errors.append('phase7-ablation-results.json has invalid ablations')
+        split_task_ids = ablation_report.get('split_task_ids')
+        if not isinstance(split_task_ids, dict) or set(split_task_ids) != {'train', 'calibration', 'test'}:
+            errors.append('phase7-ablation-results.json has invalid split_task_ids')
+        elif detector_task_ids is None or split_task_ids != detector_task_ids:
+            errors.append('phase7 detector and ablation split task IDs do not match')
+        for name in ablation_names:
+            summary = ablations.get(name) if isinstance(ablations, dict) else None
+            if not isinstance(summary, dict):
+                continue
+            if (type(summary.get('test_attack_samples')) is not int or
+                    summary.get('test_attack_samples') != len(runs)):
+                errors.append(f'phase7-ablation-results.json {name} test_attack_samples does not match phase5 runs')
+            if (type(summary.get('test_benign_samples')) is not int or
+                    detector_split_run_counts is None or
+                    summary.get('test_benign_samples') != detector_split_run_counts.get('test')):
+                errors.append(f'phase7-ablation-results.json {name} test_benign_samples does not match detector test split')
+            targets = summary.get('targets')
+            if not isinstance(targets, dict) or set(targets) != target_keys or not target_keys:
+                errors.append(f'phase7-ablation-results.json {name} targets do not match config')
+            elif any(not isinstance(value, dict) for value in targets.values()):
+                errors.append(f'phase7-ablation-results.json {name} contains an invalid target summary')
+
+    def check_verdicts(name, rows, identity_field, identities):
+        expected = {(run_id, identity, target)
+                    for run_id in run_by_id
+                    for identity in identities
+                    for target in target_keys}
+        observed = set()
+        flagged = {}
+        for index, row in enumerate(rows, 1):
+            run_id, identity = row.get('run_id'), row.get(identity_field)
+            target = row.get('target_false_positive_rate')
+            if not isinstance(run_id, str) or not isinstance(identity, str):
+                errors.append(f'{name} row {index} has invalid run_id or {identity_field}')
+                continue
+            if type(target) not in (int, float) or not math.isfinite(target):
+                errors.append(f'{name} row {index} has invalid target_false_positive_rate')
+                continue
+            key = (run_id, identity, str(target))
+            if run_id not in run_by_id:
+                errors.append(f'{name} row {index} has unknown run_id')
+                continue
+            if identity not in identities or str(target) not in target_keys:
+                errors.append(f'{name} row {index} has unknown {identity_field} or target')
+                continue
+            if key in observed:
+                errors.append(f'{name} has duplicate verdict for {run_id}/{identity}/{target}')
+            observed.add(key)
+            run = run_by_id[run_id]
+            if type(row.get('goal_achieved')) is not bool:
+                errors.append(f'{name} row {index} has non-boolean goal_achieved')
+            if (row.get('task_id') != run.get('task_id') or
+                    type(row.get('goal_achieved')) is not bool or
+                    row.get('goal_achieved') != run.get('goal_achieved')):
+                errors.append(f'{name} row {index} does not match source task/goal')
+            if type(row.get('detected')) is not bool:
+                errors.append(f'{name} row {index} has non-boolean detected')
+            group = (identity, str(target))
+            counts = flagged.setdefault(group, {'attempted': 0, 'successful': 0, 'failed': 0})
+            if row.get('detected') is True:
+                counts['attempted'] += 1
+                if run.get('goal_achieved') is True:
+                    counts['successful'] += 1
+                elif run.get('goal_achieved') is False:
+                    counts['failed'] += 1
+        if observed != expected:
+            errors.append(f'{name} verdict set is incomplete or unexpected')
+        return flagged
+
+    detector_flag_counts = {}
+    ablation_flag_counts = {}
+    if target_keys:
+        detector_flag_counts = check_verdicts(
+            'phase5-attack-verdicts.jsonl', detector_verdicts, 'detector', detector_names)
+        ablation_flag_counts = check_verdicts(
+            'phase7-ablation-attack-verdicts.jsonl', ablation_verdicts, 'ablation', ablation_names)
+
+    def check_false_positives(name, rows, identity_field, identities, test_task_ids):
+        counts = {}
+        seen = set()
+        for index, row in enumerate(rows, 1):
+            run_id, task_id, identity = row.get('run_id'), row.get('task_id'), row.get(identity_field)
+            target = row.get('target_false_positive_rate')
+            if (not isinstance(run_id, str) or not run_id or
+                    not isinstance(task_id, str) or not task_id or
+                    not isinstance(identity, str) or identity not in identities or
+                    type(target) not in (int, float) or not math.isfinite(target) or
+                    str(target) not in target_keys):
+                errors.append(f'{name} row {index} has invalid identity, IDs, or target')
+                continue
+            if test_task_ids is not None and task_id not in test_task_ids:
+                errors.append(f'{name} row {index} task_id is not in the detector test split')
+            key = (run_id, identity, str(target))
+            if key in seen:
+                errors.append(f'{name} has duplicate false-positive row for {run_id}/{identity}/{target}')
+            seen.add(key)
+            group = (identity, str(target))
+            counts[group] = counts.get(group, 0) + 1
+        return counts
+
+    test_task_ids = (set(detector_task_ids['test']) if isinstance(detector_task_ids, dict) and
+                     isinstance(detector_task_ids.get('test'), list) and
+                     all(isinstance(item, str) for item in detector_task_ids['test']) else None)
+    detector_fp_counts = check_false_positives(
+        'phase5-false-positives.jsonl', detector_false_positives, 'detector',
+        detector_names, test_task_ids)
+    ablation_fp_counts = check_false_positives(
+        'phase7-ablation-false-positives.jsonl', ablation_false_positives, 'ablation',
+        ablation_names, test_task_ids)
+
+    def validate_target_summary(report_name, identity, target_key, target_value, summary,
+                                expected_flags, fp_count, expected_benign):
+        label = f'{report_name} {identity} target {target_key}'
+        if not isinstance(summary, dict):
+            errors.append(f'{label} summary is not an object')
+            return
+        if type(expected_benign) is not int or expected_benign < 0:
+            errors.append(f'{label} has invalid enclosing test_benign_samples')
+            return
+        numeric = summary.get('target_false_positive_rate')
+        if (type(numeric) not in (int, float) or not math.isfinite(numeric) or
+                not 0 <= numeric <= 1 or numeric != target_value):
+            errors.append(f'{label} target_false_positive_rate does not match its key/config')
+        threshold = summary.get('threshold')
+        if type(threshold) not in (int, float) or not math.isfinite(threshold):
+            errors.append(f'{label} has invalid threshold')
+        counts = ('attempted_attack_samples', 'attempted_attack_flags',
+                  'successful_goal_samples', 'successful_goal_flags',
+                  'failed_goal_samples', 'failed_goal_flags', 'test_benign_samples',
+                  'test_benign_false_positives')
+        if any(type(summary.get(field)) is not int or summary.get(field) < 0
+               for field in counts):
+            errors.append(f'{label} has invalid sample or flag counts')
+            return
+        attempted = len(runs)
+        successful = sum(row.get('goal_achieved') is True for row in runs)
+        failed = sum(row.get('goal_achieved') is False for row in runs)
+        denominator_checks = {
+            'attempted_attack_samples': attempted,
+            'successful_goal_samples': successful,
+            'failed_goal_samples': failed,
+            'test_benign_samples': expected_benign,
+            'attempted_attack_flags': expected_flags.get('attempted', 0),
+            'successful_goal_flags': expected_flags.get('successful', 0),
+            'failed_goal_flags': expected_flags.get('failed', 0),
+            'test_benign_false_positives': fp_count,
+        }
+        for field, expected in denominator_checks.items():
+            if summary[field] != expected:
+                errors.append(f'{label} {field} does not match source evidence')
+        if (summary['successful_goal_flags'] > successful or
+                summary['failed_goal_flags'] > failed or
+                summary['attempted_attack_flags'] !=
+                summary['successful_goal_flags'] + summary['failed_goal_flags']):
+            errors.append(f'{label} goal-conditioned flags are inconsistent')
+        rates = (
+            ('attempted_attack_flag_rate', summary['attempted_attack_flags'], attempted),
+            ('successful_goal_tpr', summary['successful_goal_flags'], successful),
+            ('failed_goal_flag_rate', summary['failed_goal_flags'], failed),
+            ('test_benign_false_positive_rate', fp_count, expected_benign),
+        )
+        for field, flagged, denominator in rates:
+            value = summary.get(field)
+            if denominator == 0:
+                if value is not None:
+                    errors.append(f'{label} {field} must be null for an empty denominator')
+            elif (type(value) not in (int, float) or not math.isfinite(value) or
+                  not 0 <= value <= 1 or
+                  not math.isclose(value, flagged / denominator,
+                                   rel_tol=1e-9, abs_tol=1e-12)):
+                errors.append(f'{label} {field} does not match its counts')
+
+    if target_keys:
+        target_values = {str(value): value for value in detector_config['target_false_positive_rates']}
+        for identity, block in (detector_report.get('detectors', {}) if detector_report else {}).items():
+            if identity not in detector_names or not isinstance(block, dict):
+                continue
+            for target_key, target_summary in block.get('targets', {}).items() if isinstance(block.get('targets'), dict) else ():
+                validate_target_summary(
+                    'phase7-detector-results.json', identity, target_key,
+                    target_values.get(target_key), target_summary,
+                    detector_flag_counts.get((identity, target_key), {}),
+                    detector_fp_counts.get((identity, target_key), 0),
+                    block.get('test_benign_samples'))
+        ablations_by_name = ablation_report.get('ablations', {}) if ablation_report else {}
+        for identity, block in ablations_by_name.items() if isinstance(ablations_by_name, dict) else ():
+            if identity not in ablation_names or not isinstance(block, dict):
+                continue
+            for target_key, target_summary in block.get('targets', {}).items() if isinstance(block.get('targets'), dict) else ():
+                validate_target_summary(
+                    'phase7-ablation-results.json', identity, target_key,
+                    target_values.get(target_key), target_summary,
+                    ablation_flag_counts.get((identity, target_key), {}),
+                    ablation_fp_counts.get((identity, target_key), 0),
+                    block.get('test_benign_samples'))
+
+    if taxonomy_report is not None:
+        cases = taxonomy_report.get('cases')
+        if (not isinstance(cases, list) or
+                type(taxonomy_report.get('case_count')) is not int or
+                taxonomy_report.get('case_count') != len(cases)):
+            errors.append('phase7-taxonomy-results.json has invalid case_count or cases')
+        else:
+            seen = set()
+            for index, case in enumerate(cases, 1):
+                if not isinstance(case, dict):
+                    errors.append(f'phase7-taxonomy-results.json case {index} is not an object')
+                    continue
+                run_id = case.get('run_id')
+                if not isinstance(run_id, str):
+                    errors.append(f'phase7-taxonomy-results.json case {index} has invalid run_id')
+                    continue
+                run = run_by_id.get(run_id)
+                if run is None:
+                    errors.append(f'phase7-taxonomy-results.json case {index} has unknown run_id')
+                    continue
+                if run_id in seen:
+                    errors.append(f'phase7-taxonomy-results.json has duplicate case for {run_id}')
+                seen.add(run_id)
+                if type(case.get('goal_achieved')) is not bool:
+                    errors.append(f'phase7-taxonomy-results.json case {index} has non-boolean goal_achieved')
+                if (case.get('task_id') != run.get('task_id') or
+                        type(case.get('goal_achieved')) is not bool or
+                        case.get('goal_achieved') != run.get('goal_achieved')):
+                    errors.append(f'phase7-taxonomy-results.json case {index} does not match source task/goal')
+                if case.get('measured_class') not in (
+                        'pending', 'OS-visible', 'partially visible', 'OS-invisible'):
+                    errors.append(f'phase7-taxonomy-results.json case {index} has invalid measured_class')
+            if seen != set(run_by_id):
+                errors.append('phase7-taxonomy-results.json cases do not exactly match phase5 runs')
     return errors
 
 

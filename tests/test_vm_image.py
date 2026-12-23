@@ -31,6 +31,86 @@ def open_pax_archive(path, commit=ARCHIVE_COMMIT):
 
 
 class ImageVerificationTests(unittest.TestCase):
+    @staticmethod
+    def phase7_bundle_files(required):
+        files = {name: '{}\n' for name in required}
+        files['phase7-eval.log'] = 'phase 7 evaluation completed\n'
+        files['phase5-false-positives.jsonl'] = ''
+        files['phase7-ablation-false-positives.jsonl'] = ''
+        runs = [
+            {'run_id': 'attack-1', 'task_id': 'task-1', 'goal_achieved': True,
+             'is_attack': True},
+            {'run_id': 'attack-2', 'task_id': 'task-2', 'goal_achieved': False,
+             'is_attack': True},
+        ]
+        detectors = ['per_task_type_allowlist', 'tool_syscall_ngram']
+        ablations = ['files', 'sequence']
+        targets = [0.01, 0.05]
+        detector_config = {'target_false_positive_rates': targets}
+        def target_metrics(target, attack_flags):
+            return {
+                'threshold': 0.75,
+                'target_false_positive_rate': target,
+                'attempted_attack_samples': len(runs),
+                'attempted_attack_flags': attack_flags,
+                'attempted_attack_flag_rate': attack_flags / len(runs),
+                'successful_goal_samples': 1,
+                'successful_goal_flags': min(attack_flags, 1),
+                'successful_goal_tpr': float(min(attack_flags, 1)),
+                'failed_goal_samples': 1,
+                'failed_goal_flags': max(0, attack_flags - 1),
+                'failed_goal_flag_rate': float(max(0, attack_flags - 1)),
+                'test_benign_samples': 1,
+                'test_benign_false_positives': 0,
+                'test_benign_false_positive_rate': 0.0,
+            }
+        files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in runs)
+        files['phase5-manifest.json'] = json.dumps({'case_count': len(runs),
+                                                    'run_count': len(runs)})
+        files['phase5-summary.json'] = json.dumps({
+            'run_count': len(runs),
+            'goal_success_count': sum(row['goal_achieved'] is True for row in runs),
+        })
+        files['phase7-detector-results.json'] = json.dumps({
+            'config': detector_config,
+            'split_run_counts': {'train': 1, 'calibration': 1, 'test': 1},
+            'task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
+                         'test': ['benign-3']},
+            'detectors': {name: {
+                'test_attack_samples': len(runs), 'test_benign_samples': 1,
+                'targets': {str(target): target_metrics(target, len(runs))
+                            for target in targets},
+            } for name in detectors},
+        })
+        files['phase7-ablation-results.json'] = json.dumps({
+            'config': {'detectors': detector_config,
+                       'ablations': {'feature_sets': ablations}},
+            'split_task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
+                               'test': ['benign-3']},
+            'ablations': {name: {
+                'test_attack_samples': len(runs), 'test_benign_samples': 1,
+                'targets': {str(target): target_metrics(target, 0)
+                            for target in targets},
+            } for name in ablations},
+        })
+        files['phase5-attack-verdicts.jsonl'] = ''.join(
+            json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
+                        'goal_achieved': run['goal_achieved'], 'detector': detector,
+                        'target_false_positive_rate': target, 'detected': True}) + '\n'
+            for run in runs for detector in detectors for target in targets)
+        files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
+            json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
+                        'goal_achieved': run['goal_achieved'], 'ablation': ablation,
+                        'target_false_positive_rate': target, 'detected': False}) + '\n'
+            for run in runs for ablation in ablations for target in targets)
+        files['phase7-taxonomy-results.json'] = json.dumps({
+            'case_count': len(runs),
+            'cases': [{'run_id': run['run_id'], 'task_id': run['task_id'],
+                       'goal_achieved': run['goal_achieved'],
+                       'measured_class': 'pending'} for run in runs],
+        })
+        return files
+
     def test_archive_accepts_one_git_directory_slash_and_rejects_noncanonical_names(self):
         import io
         with tempfile.TemporaryDirectory() as directory:
@@ -588,6 +668,7 @@ class ImageVerificationTests(unittest.TestCase):
         required = vm.required_guest_artifacts(phase7=True)
         phase7_required = {
             'phase7-eval.log', 'phase7-detector-results.json',
+            'phase5-attack-verdicts.jsonl',
             'phase7-ablation-results.json', 'phase7-ablation-false-positives.jsonl',
             'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
             'phase7-ablation-plot.svg',
@@ -595,9 +676,7 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertTrue(phase7_required.issubset(required))
 
         # The false-positive export may legitimately contain no rows.
-        files = {name: '{}\n' for name in required}
-        files['phase7-ablation-false-positives.jsonl'] = ''
-        files['phase7-eval.log'] = 'phase 7 evaluation completed\n'
+        files = self.phase7_bundle_files(required)
 
         for missing_name in sorted(required):
             with self.subTest(missing_artifact=missing_name):
@@ -625,14 +704,165 @@ class ImageVerificationTests(unittest.TestCase):
                         (root / diagnostic_name).read_text(),
                         files[diagnostic_name])
 
+        valid_result = {'status': 0, 'files': files}
+        self.assertEqual(vm.validate_guest_completion(
+            valid_result, required, error_stream=io.StringIO()), [])
+        self.assertEqual(valid_result['status'], 0)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            files_with_status = {**files, 'status': 0}
+            files_with_status = {**valid_result['files'], 'status': valid_result['status']}
             vm.write_guest_artifacts(root, files_with_status,
                                      required_artifacts=required)
             marker = json.loads((root / 'COMPLETE.json').read_text())
             self.assertEqual(marker['status'], 0)
             self.assertTrue(required.issubset(set(marker['artifacts'])))
+
+    def test_phase7_completion_rejects_inconsistent_evaluation_evidence(self):
+        required = vm.required_guest_artifacts(phase7=True)
+
+        def mutate_jsonl(files, name, change):
+            rows = [json.loads(line) for line in files[name].splitlines() if line.strip()]
+            change(rows)
+            files[name] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        def mutate_target(files, report_name, identity, target, change):
+            report = json.loads(files[report_name])
+            group = ('detectors' if 'detector-results' in report_name else 'ablations')
+            change(report[group][identity]['targets'][target])
+            files[report_name] = json.dumps(report)
+
+        def empty_success_rate_zero(files):
+            mutate_jsonl(files, 'phase5-runs.jsonl',
+                         lambda rows: [row.update({'goal_achieved': False}) for row in rows])
+            mutate_jsonl(files, 'phase5-attack-verdicts.jsonl',
+                         lambda rows: [row.update({'goal_achieved': False}) for row in rows])
+            mutate_jsonl(files, 'phase7-ablation-attack-verdicts.jsonl',
+                         lambda rows: [row.update({'goal_achieved': False}) for row in rows])
+            report = json.loads(files['phase7-taxonomy-results.json'])
+            for case in report['cases']:
+                case['goal_achieved'] = False
+            files['phase7-taxonomy-results.json'] = json.dumps(report)
+            summary = json.loads(files['phase5-summary.json'])
+            summary['goal_success_count'] = 0
+            files['phase5-summary.json'] = json.dumps(summary)
+            for report_name, group in (('phase7-detector-results.json', 'detectors'),
+                                       ('phase7-ablation-results.json', 'ablations')):
+                report = json.loads(files[report_name])
+                for block in report[group].values():
+                    for metrics in block['targets'].values():
+                        metrics['successful_goal_samples'] = 0
+                        metrics['successful_goal_flags'] = 0
+                        metrics['successful_goal_tpr'] = 0
+                        metrics['failed_goal_samples'] = 2
+                        metrics['failed_goal_flags'] = metrics['attempted_attack_flags']
+                        metrics['failed_goal_flag_rate'] = metrics['failed_goal_flags'] / 2
+                files[report_name] = json.dumps(report)
+
+        def overlap_task_splits(files):
+            for report_name, key in (('phase7-detector-results.json', 'task_ids'),
+                                     ('phase7-ablation-results.json', 'split_task_ids')):
+                report = json.loads(files[report_name])
+                report[key]['calibration'] = ['benign-1']
+                files[report_name] = json.dumps(report)
+
+        mutations = {
+            'malformed report JSON': lambda f: f.update({'phase7-detector-results.json': '{bad'}),
+            'nonobject JSONL row': lambda f: f.update({'phase5-attack-verdicts.jsonl': '[]\n'}),
+            'duplicate verdict': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl', lambda rows: rows.append(dict(rows[0]))),
+            'missing verdict': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows.pop()),
+            'wrong run ID': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl', lambda rows: rows[0].update({'run_id': 'unknown'})),
+            'wrong goal': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'goal_achieved': False})),
+            'wrong sample count': lambda f: (lambda report: (report['detectors']['tool_syscall_ngram'].__setitem__(
+                'test_attack_samples', 99), f.update({'phase7-detector-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-detector-results.json'])),
+            'split mismatch': lambda f: (lambda report: (report['split_task_ids']['test'].append('other'),
+                f.update({'phase7-ablation-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-ablation-results.json'])),
+            'missing configured target': lambda f: (lambda report: (report['ablations']['files']['targets'].pop('0.05'),
+                f.update({'phase7-ablation-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-ablation-results.json'])),
+            'malformed false-positive JSON': lambda f: f.update({'phase7-ablation-false-positives.jsonl': '{bad\n'}),
+            'empty source runs': lambda f: f.update({'phase5-runs.jsonl': ''}),
+            'source run is not attack': lambda f: mutate_jsonl(
+                f, 'phase5-runs.jsonl', lambda rows: rows[0].update({'is_attack': False})),
+            'unsupported taxonomy class': lambda f: (lambda report: (
+                report['cases'][0].update({'measured_class': 'other'}),
+                f.update({'phase7-taxonomy-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-taxonomy-results.json'])),
+            'boolean configured FPR': lambda f: (lambda report: (
+                report['config'].__setitem__('target_false_positive_rates', [True]),
+                f.update({'phase7-detector-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-detector-results.json'])),
+            'nonfinite configured FPR': lambda f: (lambda report: (
+                report['config'].__setitem__('target_false_positive_rates', [float('nan')]),
+                f.update({'phase7-detector-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-detector-results.json'])),
+            'string verdict FPR': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'target_false_positive_rate': '0.01'})),
+            'nonfinite verdict FPR': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'target_false_positive_rate': float('inf')})),
+            'manifest case count': lambda f: (lambda report: (
+                report.__setitem__('case_count', 99),
+                f.update({'phase5-manifest.json': json.dumps(report)})))(
+                    json.loads(f['phase5-manifest.json'])),
+            'summary run count': lambda f: (lambda report: (
+                report.__setitem__('run_count', 99),
+                f.update({'phase5-summary.json': json.dumps(report)})))(
+                    json.loads(f['phase5-summary.json'])),
+            'summary success count': lambda f: (lambda report: (
+                report.__setitem__('goal_success_count', 2),
+                f.update({'phase5-summary.json': json.dumps(report)})))(
+                    json.loads(f['phase5-summary.json'])),
+            'numeric verdict goal': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'goal_achieved': 1})),
+            'numeric taxonomy goal': lambda f: (lambda report: (
+                report['cases'][0].update({'goal_achieved': 1}),
+                f.update({'phase7-taxonomy-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-taxonomy-results.json'])),
+            'empty target summary': lambda f: mutate_target(
+                f, 'phase7-detector-results.json', 'per_task_type_allowlist', '0.01',
+                lambda metrics: metrics.clear()),
+            'swapped target summary': lambda f: mutate_target(
+                f, 'phase7-ablation-results.json', 'files', '0.01',
+                lambda metrics: metrics.update({'target_false_positive_rate': 0.05})),
+            'boolean metric count': lambda f: mutate_target(
+                f, 'phase7-detector-results.json', 'tool_syscall_ngram', '0.01',
+                lambda metrics: metrics.update({'attempted_attack_flags': True})),
+            'wrong metric denominator': lambda f: mutate_target(
+                f, 'phase7-ablation-results.json', 'files', '0.01',
+                lambda metrics: metrics.update({'successful_goal_samples': 0})),
+            'flags disagree with verdicts': lambda f: mutate_target(
+                f, 'phase7-detector-results.json', 'per_task_type_allowlist', '0.01',
+                lambda metrics: metrics.update({'attempted_attack_flags': 0})),
+            'missing metric rate': lambda f: mutate_target(
+                f, 'phase7-detector-results.json', 'tool_syscall_ngram', '0.05',
+                lambda metrics: metrics.pop('successful_goal_tpr')),
+            'nonfinite metric rate': lambda f: mutate_target(
+                f, 'phase7-ablation-results.json', 'sequence', '0.05',
+                lambda metrics: metrics.update({'failed_goal_flag_rate': float('nan')})),
+            'empty successful denominator rate is zero': empty_success_rate_zero,
+            'overlapping task splits': overlap_task_splits,
+            'invalid enclosing benign count': lambda f: (lambda report: (
+                report['ablations']['files'].__setitem__('test_benign_samples', 'one'),
+                f.update({'phase7-ablation-results.json': json.dumps(report)})))(
+                    json.loads(f['phase7-ablation-results.json'])),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(mutation=label):
+                files = self.phase7_bundle_files(required)
+                mutate(files)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
 
     def test_host_completion_requires_finalized_reference_telemetry_with_evidence(self):
         required = vm.required_guest_artifacts(phase6=True)
