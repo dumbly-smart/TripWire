@@ -1333,6 +1333,24 @@ def validate_phase7_evaluation_bundle(files):
                 continue
             if test_task_ids is not None and task_id not in test_task_ids:
                 errors.append(f'{name} row {index} task_id is not in the detector test split')
+            score, threshold = row.get('score'), row.get('threshold')
+            valid_score = finite_number(score)
+            valid_threshold = finite_number(threshold)
+            if not valid_score:
+                errors.append(f'{name} row {index} has invalid score')
+            if not valid_threshold:
+                errors.append(f'{name} row {index} has invalid threshold')
+            if valid_score and valid_threshold:
+                if score <= threshold:
+                    errors.append(f'{name} row {index} score is not above threshold')
+                summary_map = detectors if identity_field == 'detector' else (
+                    ablation_report.get('ablations') if isinstance(ablation_report, dict) else None)
+                summary_block = summary_map.get(identity) if isinstance(summary_map, dict) else None
+                target_summaries = summary_block.get('targets') if isinstance(summary_block, dict) else None
+                target_summary = target_summaries.get(str(target)) if isinstance(target_summaries, dict) else None
+                calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+                if not finite_number(calibrated) or threshold != calibrated:
+                    errors.append(f'{name} row {index} threshold does not match calibrated summary')
             key = (run_id, identity, str(target))
             if key in seen:
                 errors.append(f'{name} has duplicate false-positive row for {run_id}/{identity}/{target}')

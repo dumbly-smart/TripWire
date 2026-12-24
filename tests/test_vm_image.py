@@ -2179,6 +2179,74 @@ class ImageVerificationTests(unittest.TestCase):
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
 
+    def test_phase7_false_positive_rows_require_scored_calibrated_evidence(self):
+        required = vm.required_guest_artifacts(phase7=True)
+
+        def add_false_positive(files, artifact, identity_field, identity):
+            rows = [{'run_id': 'benign-run-3', 'task_id': 'benign-3',
+                     identity_field: identity, 'target_false_positive_rate': 0.01,
+                     'score': 0.8, 'threshold': 0.75}]
+            files[artifact] = ''.join(json.dumps(row) + '\n' for row in rows)
+            report_name = ('phase7-detector-results.json' if identity_field == 'detector'
+                           else 'phase7-ablation-results.json')
+            group_name = 'detectors' if identity_field == 'detector' else 'ablations'
+            report = json.loads(files[report_name])
+            summary = report[group_name][identity]['targets']['0.01']
+            summary['test_benign_false_positives'] = 1
+            summary['test_benign_false_positive_rate'] = 1.0
+            files[report_name] = json.dumps(report)
+
+        targets = [
+            ('phase5-false-positives.jsonl', 'detector', 'per_task_type_allowlist',
+             'phase7-detector-results.json'),
+            ('phase7-ablation-false-positives.jsonl', 'ablation', 'files',
+             'phase7-ablation-results.json'),
+        ]
+        for artifact, identity_field, identity, _ in targets:
+            files = self.phase7_bundle_files(required)
+            add_false_positive(files, artifact, identity_field, identity)
+            result = {'status': 0, 'files': files}
+            errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+            self.assertEqual(errors, [])
+            self.assertEqual(result['status'], 0)
+
+        def mutate_row(files, artifact, change):
+            rows = [json.loads(line) for line in files[artifact].splitlines() if line.strip()]
+            change(rows[0])
+            files[artifact] = json.dumps(rows[0]) + '\n'
+
+        invalid = [
+            ('missing score', lambda row: row.pop('score')),
+            ('boolean score', lambda row: row.update({'score': True})),
+            ('nonfinite score', lambda row: row.update({'score': float('inf')})),
+            ('oversized score', lambda row: row.update({'score': 10 ** 400})),
+            ('missing threshold', lambda row: row.pop('threshold')),
+            ('boolean threshold', lambda row: row.update({'threshold': True})),
+            ('nonfinite threshold', lambda row: row.update({'threshold': float('nan')})),
+            ('oversized threshold', lambda row: row.update({'threshold': 10 ** 400})),
+            ('score does not exceed cutoff', lambda row: row.update({'score': 0.75})),
+            ('score below cutoff', lambda row: row.update({'score': 0.7})),
+            ('mismatched cutoff', lambda row: row.update({'threshold': 0.7})),
+        ]
+        for artifact, identity_field, identity, _ in targets:
+            for label, change in invalid:
+                with self.subTest(artifact=artifact, case=label):
+                    files = self.phase7_bundle_files(required)
+                    add_false_positive(files, artifact, identity_field, identity)
+                    mutate_row(files, artifact, change)
+                    result = {'status': 0, 'files': files}
+                    errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                    self.assertTrue(errors)
+                    self.assertEqual(result['status'], 1)
+                    with tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        files_with_status = {**result['files'], 'status': result['status']}
+                        vm.write_guest_artifacts(root, files_with_status,
+                                                 required_artifacts=required)
+                        self.assertFalse((root / 'COMPLETE.json').exists())
+                        self.assertEqual((root / 'phase7-eval.log').read_text(),
+                                         'phase 7 evaluation completed\n')
+
     def test_phase7_taxonomy_class_must_be_supported_by_source_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)
 
