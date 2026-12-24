@@ -47,6 +47,24 @@ class DetectorMetricTests(unittest.TestCase):
         self.assertEqual(metrics["false_positives"], 1)
         self.assertEqual(metrics["false_positive_rate"], 0.25)
 
+    def test_threshold_cutoff_is_non_increasing_through_full_fpr_range(self):
+        scores = [0.0, 1.0, 2.0, 3.0]
+        targets = [0, 0.25, 0.5, 0.75, 1.0]
+        cutoffs = [threshold_at_fpr(scores, target) for target in targets]
+        self.assertEqual(cutoffs, [3.0, 2.0, 1.0, 0.0, 0.0])
+        self.assertTrue(all(left >= right for left, right in zip(cutoffs, cutoffs[1:])))
+
+    def test_full_fpr_target_keeps_observed_cutoff_and_strict_ties_conservative(self):
+        scores = [1.0, 1.0, 2.0, 2.0]
+        cutoff = threshold_at_fpr(scores, 1.0)
+        self.assertEqual(cutoff, 1.0)
+        metrics = binary_metrics([False] * len(scores), scores, cutoff)
+        self.assertEqual(metrics["false_positives"], 2)
+        self.assertEqual(metrics["false_positive_rate"], 0.5)
+
+    def test_full_fpr_target_with_singleton_sample_returns_that_score(self):
+        self.assertEqual(threshold_at_fpr([4.2], 1.0), 4.2)
+
     def test_small_calibration_set_cannot_claim_one_percent_threshold(self):
         cutoff = threshold_at_fpr([0.0, 0.1, 0.2], 0.01)
         self.assertEqual(cutoff, 0.2)

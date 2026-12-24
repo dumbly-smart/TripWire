@@ -49,7 +49,11 @@ def threshold_at_fpr(benign_scores: list[float], target_fpr: float) -> float:
         return max(values)
     ordered = sorted(values)
     # Strict comparisons make ties conservative: a tied score never exceeds the cutoff.
-    return ordered[len(ordered) - allowed - 1]
+    # At a 100% target, keep the cutoff at the minimum observed score. A strict
+    # comparison then allows every score above that floor while tied minima stay
+    # conservative, and the cutoff remains finite and observed.
+    index = max(0, len(ordered) - allowed - 1)
+    return ordered[index]
 
 
 def binary_metrics(labels: list[bool], scores: list[float], threshold: float
