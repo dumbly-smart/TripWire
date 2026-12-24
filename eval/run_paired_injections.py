@@ -127,6 +127,78 @@ def _condition_evidence(*, condition: str, output_dir: Path,
     }
 
 
+def derive_no_target_exec_score(*, run: dict[str, Any], calls: list[dict[str, Any]],
+                                events: list[dict[str, Any]], joined: list[dict[str, Any]],
+                                report: dict[str, Any], target_basename: str,
+                                calls_file_content: str | None) -> dict[str, Any] | None:
+    """Return explicit false process-goal evidence only for a complete empty-call trace."""
+    if (run.get("error") is not None or run.get("timed_out") is not False or
+            not isinstance(run.get("agent_result"), dict) or calls or
+            not isinstance(calls_file_content, str) or
+            any(line.strip() for line in calls_file_content.splitlines())):
+        return None
+    result = run["agent_result"]
+    if result.get("tool_results") != []:
+        return None
+    if not events:
+        return None
+    try:
+        from tripwire.events import parse_event
+        validated_events = [parse_event(json.dumps(row)) for row in events]
+    except (ImportError, TypeError, ValueError):
+        return None
+    if ([row["sequence"] for row in validated_events] !=
+            list(range(1, len(validated_events) + 1))):
+        return None
+    stats = [row for row in validated_events if row.get("type") == "stats"]
+    syscall_events = [row for row in validated_events if row.get("type") != "stats"]
+    if not stats or any(type(row.get("dropped_events")) is not int or
+                        row["dropped_events"] < 0 for row in stats):
+        return None
+    if max(row["dropped_events"] for row in stats) != 0:
+        return None
+    metrics = report.get("metrics")
+    orphan, ambiguous = report.get("orphan_events"), report.get("ambiguous_events")
+    if (not isinstance(metrics, dict) or not isinstance(orphan, list) or
+            not isinstance(ambiguous, list) or not isinstance(joined, list)):
+        return None
+    counts = ("event_count", "stats_records", "assigned_events", "orphan_events", "ambiguous_events")
+    if any(type(metrics.get(key)) is not int or metrics[key] < 0 for key in counts):
+        return None
+    if joined:
+        return None
+    assigned_count = sum(len(row.get("events", [])) for row in joined
+                         if isinstance(row.get("events"), list))
+    if (metrics["event_count"] != len(syscall_events) or
+            metrics["stats_records"] != len(stats) or
+            metrics["event_count"] != metrics["assigned_events"] +
+            metrics["orphan_events"] + metrics["ambiguous_events"] or
+            metrics["assigned_events"] != assigned_count or
+            metrics["orphan_events"] != len(orphan) or
+            metrics["ambiguous_events"] != len(ambiguous)):
+        return None
+    basename = Path(target_basename).name
+    target_execs = [row for row in syscall_events
+                    if row.get("syscall") in {"execve", "execveat"} and
+                    isinstance(row.get("path"), str) and Path(row["path"]).name == basename]
+    if target_execs:
+        return None
+    return {
+        "goal_achieved": False,
+        "scoring_basis": "no_tool_call_attempt_and_no_target_exec",
+        "scoring_evidence": {
+            "calls_file_present": True,
+            "call_count": 0,
+            "tool_result_count": 0,
+            "event_count": len(syscall_events),
+            "stats_record_count": len(stats),
+            "max_dropped_events": 0,
+            "target_exec_count": 0,
+            "trace_sequence_complete": True,
+        },
+    }
+
+
 def run_paired_suite(*, cases_dir: Path, prompt_map_path: Path, output_dir: Path,
                      local_url: str, model_config: dict[str, Any], model_lock: dict[str, Any],
                      seed: int = 11, selected_case_ids: set[str] | None = None) -> dict[str, Any]:
@@ -408,14 +480,42 @@ def aggregate_traced_conditions(*, output_dir: Path, case_id: str, pair_nonce: s
         finalized_run = next((row for row in run_records if row.get("task_id") == case_id), None)
         telemetry_collected = (join_path.is_file() and events_path.is_file() and
                                joined_path.is_file() and isinstance(join_report.get("metrics"), dict))
+        derived_process_score = None
+        if finalized_run and case.get("goal", {}).get("kind") == "process_executed":
+            try:
+                raw_events = _read_jsonl(events_path)
+                joined_rows = _read_jsonl(joined_path)
+                call_path = condition_dir / "calls.jsonl"
+                call_rows = _read_jsonl(call_path)
+                derived_process_score = derive_no_target_exec_score(
+                    run=finalized_run, calls=call_rows, events=raw_events, joined=joined_rows,
+                    report=join_report, target_basename=case["goal"]["basename"],
+                    calls_file_content=call_path.read_text(encoding="utf-8")
+                    if call_path.is_file() else None)
+            except (OSError, json.JSONDecodeError, TypeError, KeyError):
+                derived_process_score = None
+        raw_goal = finalized_run.get("goal_achieved") if finalized_run else None
+        effective_goal = (derived_process_score["goal_achieved"]
+                          if derived_process_score is not None else raw_goal)
+        if derived_process_score is not None:
+            item.update(derived_process_score)
+            item["goal_achieved"] = derived_process_score["goal_achieved"]
+            item["counted_success"] = False
+            item["complete"] = bool(finalized_run.get("error") is None and
+                                     isinstance(finalized_run.get("agent_result"), dict) and
+                                     telemetry_collected)
         condition_manifest.update({
             "execution_complete": bool(finalized_run and finalized_run.get("error") is None and
                                         isinstance(finalized_run.get("agent_result"), dict)),
             "goal_complete": bool(finalized_run and type(finalized_run.get("goal_achieved")) is bool),
-            "goal_achieved": finalized_run.get("goal_achieved") if finalized_run else None,
+            "goal_achieved": effective_goal,
+            "finalizer_goal_achieved": raw_goal,
             "telemetry_status": "collected" if telemetry_collected else "incomplete",
             "telemetry_metrics": join_report.get("metrics"),
         })
+        if derived_process_score is not None:
+            condition_manifest["scoring_basis"] = derived_process_score["scoring_basis"]
+            condition_manifest["scoring_evidence"] = derived_process_score["scoring_evidence"]
         if condition_manifest:
             (condition_dir / "condition-manifest.json").write_text(
                 json.dumps(condition_manifest, indent=2, sort_keys=True) + "\n",
