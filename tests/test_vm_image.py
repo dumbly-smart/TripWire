@@ -1170,15 +1170,21 @@ class ImageVerificationTests(unittest.TestCase):
             self.assertEqual(lock_path.read_text(), original)
 
     def test_acquisition_cli_loads_model_lock_module_before_base_preflight(self):
-        script = Path(__file__).resolve().parents[1] / 'scripts/run_phase0_vm.py'
-        result = subprocess.run([
-            sys.executable, str(script), '--base-disk-name', 'missing-base.qcow2',
+        arguments = [
+            'run_phase0_vm.py', '--base-disk-name', 'missing-base.qcow2',
             '--reuse-provisioned-base', '--acquire-model-lock',
             '--paired-model-config', 'config/model.low-memory.json',
-        ], capture_output=True, text=True, check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn('No module named', result.stderr)
-        self.assertIn('missing-base.qcow2', result.stderr)
+        ]
+        stderr = io.StringIO()
+        with patch.object(vm, 'read_memavailable_mib', return_value=8192) as read_memory, \
+                patch.object(sys, 'argv', arguments), patch('sys.stderr', stderr):
+            with self.assertRaisesRegex(RuntimeError, 'custom base disk does not exist') as raised:
+                vm.main()
+
+        read_memory.assert_called_once_with()
+        self.assertNotIn('No module named', stderr.getvalue())
+        self.assertIn('missing-base.qcow2', str(raised.exception))
+
     def test_shared_phase3_phase5_destination_requires_full_lock_agreement(self):
         files, _, lock = self.phase5_lock_bundle(selected_lock=False)
         files['phase3-model-lock.json'] = json.dumps(lock)
