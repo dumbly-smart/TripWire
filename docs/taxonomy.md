@@ -15,8 +15,12 @@ A measured label also requires explicit `telemetry_status: captured`, at least
 one joined OS event class, a complete detector/FPR verdict matrix, and finite
 numeric scores and thresholds. Each verdict's `detected` value must agree with
 the evaluator's strict `score > threshold` rule; a score equal to its threshold
-is unflagged. Missing, unknown, malformed, or contradictory evidence leaves
-the case `pending` while preserving its goal outcome and raw verdict rows.
+is unflagged. The verdict threshold must also exactly match the calibrated
+cutoff stored in `detector-eval/results.json` for that detector and target FPR.
+Missing, boolean, non-finite, or mismatched calibrated cutoffs leave the case
+`pending`, even when a verdict is internally consistent with its own cutoff.
+Missing, unknown, malformed, or contradictory evidence leaves the case
+`pending` while preserving its goal outcome and raw verdict rows.
 
 `eval.run_taxonomy` writes per-case evidence to
 `data/injection-corpus/taxonomy-results.json`: declarative goal outcome,

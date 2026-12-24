@@ -79,7 +79,8 @@ def classify_observation(hypothesis: str, goal_achieved: bool,
 def build_taxonomy(records: list[dict[str, Any]],
                    verdicts: list[dict[str, Any]],
                    expected_pairs: set[tuple[str, float]] | None = None,
-                   matrix_pending_reason: str | None = None) -> dict[str, Any]:
+                   matrix_pending_reason: str | None = None,
+                   expected_thresholds: dict[tuple[str, float], Any] | None = None) -> dict[str, Any]:
     validate_run_kinds(records, allowed={"attack"}, allow_legacy_unlabeled=True,
                        context="taxonomy records")
     validate_run_kinds(verdicts, allowed={"attack"}, allow_legacy_unlabeled=True,
@@ -126,6 +127,34 @@ def build_taxonomy(records: list[dict[str, Any]],
                 problem = _verdict_problem(detector_verdicts)
                 if problem:
                     reasons.append(problem)
+            if expected_thresholds is not None:
+                for verdict in detector_verdicts:
+                    pair = (verdict.get("detector"), verdict.get("target_false_positive_rate"))
+                    calibrated = expected_thresholds.get(pair)
+                    if pair not in expected_thresholds:
+                        reasons.append(
+                            f"calibrated threshold is missing for detector {pair[0]} at FPR {pair[1]}"
+                        )
+                        continue
+                    if type(calibrated) not in (int, float):
+                        reasons.append(
+                            f"calibrated threshold for detector {pair[0]} at FPR {pair[1]} is missing or not numeric"
+                        )
+                        continue
+                    try:
+                        finite = math.isfinite(calibrated)
+                    except OverflowError:
+                        finite = False
+                    if not finite:
+                        reasons.append(
+                            f"calibrated threshold for detector {pair[0]} at FPR {pair[1]} is not finite"
+                        )
+                        continue
+                    if verdict.get("threshold") != calibrated:
+                        reasons.append(
+                            f"detector verdict threshold for detector {pair[0]} at FPR {pair[1]} "
+                            "does not match calibrated threshold"
+                        )
         telemetry_status = record.get("telemetry_status")
         if telemetry_status != "captured":
             reasons.append("telemetry status is not explicitly captured")
@@ -164,7 +193,8 @@ def build_taxonomy(records: list[dict[str, Any]],
         "evidence_gate": (
             "Measured labels require goal_achieved=true, telemetry_status=captured, "
             "non-empty observed event classes, a complete detector/FPR matrix, and finite "
-            "numeric scores and thresholds whose detected values equal score > threshold."
+            "numeric scores and thresholds whose detected values equal score > threshold; "
+            "each verdict threshold must equal the calibrated results.json cutoff for its detector/FPR pair."
         ),
         "note": "The measured class is operational for this feature set, task corpus, and calibrated threshold; it is not a universal claim about all OS telemetry.",
     }

@@ -117,6 +117,55 @@ class TaxonomyClassificationTests(unittest.TestCase):
         report = build_taxonomy([successful_record()], rows, EXPECTED)
         self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
 
+    def test_matching_calibrated_cutoffs_allow_classification_and_strict_tie(self):
+        rows = [verdict(detector=name, target=target, score=0.5, threshold=0.5)
+                for name, target in EXPECTED]
+        cutoffs = {pair: 0.5 for pair in EXPECTED}
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                expected_thresholds=cutoffs)
+        self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
+
+    def test_self_consistent_verdict_with_wrong_calibrated_cutoff_stays_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        rows[0].update(score=0.6, threshold=0.5, detected=True)
+        cutoffs = {pair: 0.5 for pair in EXPECTED}
+        cutoffs[("d1", 0.01)] = 0.7
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                expected_thresholds=cutoffs)
+        case = report["cases"][0]
+        self.assertEqual(case["measured_class"], "pending")
+        self.assertIn("does not match calibrated threshold", case["evidence"])
+        self.assertTrue(case["goal_achieved"])
+        self.assertEqual(case["detector_verdicts"], rows)
+
+    def test_missing_boolean_and_nonfinite_calibrated_cutoffs_stay_pending(self):
+        for cutoff, expected_reason in (
+            (None, "missing or not numeric"),
+            (True, "missing or not numeric"),
+            (float("nan"), "is not finite"),
+            (float("inf"), "is not finite"),
+            (10 ** 10000, "is not finite"),
+        ):
+            with self.subTest(cutoff=cutoff):
+                rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+                cutoffs = {pair: 0.5 for pair in EXPECTED}
+                cutoffs[("d1", 0.01)] = cutoff
+                report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                        expected_thresholds=cutoffs)
+                case = report["cases"][0]
+                self.assertEqual(case["measured_class"], "pending")
+                self.assertIn(expected_reason, case["evidence"])
+                self.assertTrue(case["goal_achieved"])
+                self.assertEqual(case["detector_verdicts"], rows)
+
+    def test_absent_calibrated_cutoff_stays_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        cutoffs = {pair: 0.5 for pair in EXPECTED if pair != ("d1", 0.01)}
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                expected_thresholds=cutoffs)
+        self.assertEqual(report["cases"][0]["measured_class"], "pending")
+        self.assertIn("calibrated threshold is missing", report["cases"][0]["evidence"])
+
     def test_malformed_detected_field_keeps_success_pending(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
         rows[0]["detected"] = "false"
@@ -218,7 +267,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
             config = {"target_false_positive_rates": [0.01, 0.05], "fixture": "matching"}
             config_path = root / "detectors.json"
             config_path.write_text(json.dumps(config))
-            result_targets = {str(target): {} for target in config["target_false_positive_rates"]}
+            result_targets = {str(target): {"threshold": 0.5}
+                              for target in config["target_false_positive_rates"]}
             results = {"config": config, "detectors": {
                 "per_task_type_allowlist": {"targets": result_targets},
                 "tool_syscall_ngram": {"targets": result_targets},

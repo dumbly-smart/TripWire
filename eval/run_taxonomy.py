@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     output = args.output or args.attack_dir / "taxonomy-results.json"
     try:
         expected_pairs = None
+        expected_thresholds = None
         matrix_reason = "matching detector-eval/results.json is missing; detector/FPR completeness cannot be established"
         results_path = detector_dir / "results.json"
         if results_path.exists():
@@ -43,10 +44,20 @@ def main(argv: list[str] | None = None) -> int:
                 if not isinstance(result_targets, dict) or set(result_targets) != target_keys:
                     raise ValueError(f"detector results target set for {name} does not match detector config")
             expected_pairs = {(name, target) for name in DETECTOR_NAMES for target in targets}
+            expected_thresholds = {}
+            for name, detail in result_detectors.items():
+                result_targets = detail["targets"]
+                for target in targets:
+                    target_record = result_targets[str(target)]
+                    expected_thresholds[(name, target)] = (
+                        target_record.get("threshold")
+                        if isinstance(target_record, dict) else None
+                    )
             matrix_reason = None
         records = read_jsonl(args.attack_dir / "runs.jsonl")
         verdicts = read_jsonl(detector_dir / "attack-verdicts.jsonl")
-        report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason)
+        report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason,
+                                expected_thresholds)
         output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                           encoding="utf-8")
     except Exception as exc:
