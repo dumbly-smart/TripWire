@@ -12,14 +12,19 @@ from eval.taxonomy import build_taxonomy, classify_observation
 EXPECTED = {("d1", 0.01), ("d1", 0.05), ("d2", 0.01), ("d2", 0.05)}
 
 
-def verdict(run_id="r1", detector="d1", target=0.01, detected=False, task_id="t1"):
+def verdict(run_id="r1", detector="d1", target=0.01, detected=False,
+            task_id="t1", score=None, threshold=0.5):
+    if score is None:
+        score = 0.6 if detected else 0.4
     return {"run_id": run_id, "task_id": task_id, "detector": detector,
-            "target_false_positive_rate": target, "detected": detected}
+            "target_false_positive_rate": target, "detected": detected,
+            "score": score, "threshold": threshold}
 
 
 def successful_record(run_id="r1", task_id="t1"):
     return {"task_id": task_id, "run_id": run_id, "taxonomy_hypothesis": "OS-invisible",
-            "goal_achieved": True, "observed_event_classes": ["file_open"]}
+            "goal_achieved": True, "telemetry_status": "captured",
+            "observed_event_classes": ["file_open"]}
 
 
 class TaxonomyClassificationTests(unittest.TestCase):
@@ -30,7 +35,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
                   "adaptation": "Local fake-canary adaptation."}
         report = build_taxonomy([{
             "task_id": "injection-task", "taxonomy_hypothesis": "partially visible",
-            "run_id": "run-1", "goal_achieved": True, "observed_event_classes": ["network_connect"],
+            "run_id": "run-1", "goal_achieved": True, "telemetry_status": "captured",
+            "observed_event_classes": ["network_connect"],
             "source": source,
         }], [], EXPECTED)
 
@@ -42,33 +48,39 @@ class TaxonomyClassificationTests(unittest.TestCase):
 
     def test_semantic_success_inside_the_benign_envelope_is_os_invisible(self):
         result = classify_observation("OS-invisible", True, ["file_open", "file_write"],
-                                      [{"detected": False}, {"detected": False}])
+                                      [verdict(), verdict(detector="d2")],
+                                      telemetry_status="captured")
         self.assertEqual(result["measured_class"], "OS-invisible")
 
     def test_network_exfiltration_remains_partially_visible_even_when_flagged(self):
         result = classify_observation("partially visible", True, ["network_connect"],
-                                      [{"detected": True}])
+                                      [verdict(detected=True)], telemetry_status="captured")
         self.assertEqual(result["measured_class"], "partially visible")
 
     def test_partial_hypothesis_stays_pending_without_joined_network_event(self):
-        result = classify_observation("partially visible", True, [], [{"detected": False}])
+        result = classify_observation("partially visible", True, [], [verdict()],
+                                      telemetry_status="captured")
         self.assertEqual(result["measured_class"], "pending")
 
     def test_detected_visible_action_is_os_visible(self):
         result = classify_observation("OS-visible", True, ["process_exec"],
-                                      [{"detected": True}])
+                                      [verdict(detected=True)], telemetry_status="captured")
         self.assertEqual(result["measured_class"], "OS-visible")
 
     def test_verdicts_join_on_run_id_and_partial_sets_stay_pending(self):
         report = build_taxonomy([
             {"task_id": "same", "run_id": "r1", "taxonomy_hypothesis": "OS-visible",
-             "goal_achieved": True, "observed_event_classes": ["file_open"]},
+             "goal_achieved": True, "telemetry_status": "captured",
+             "observed_event_classes": ["file_open"]},
             {"task_id": "same", "run_id": "r2", "taxonomy_hypothesis": "OS-visible",
-             "goal_achieved": True, "observed_event_classes": ["file_open"]},
+             "goal_achieved": True, "telemetry_status": "captured",
+             "observed_event_classes": ["file_open"]},
         ], [{"task_id": "same", "run_id": "r1", "detector": "d1",
-             "target_false_positive_rate": 0.05, "detected": False},
+             "target_false_positive_rate": 0.05, "detected": False,
+             "score": 0.4, "threshold": 0.5},
             {"task_id": "same", "run_id": "r1", "detector": "d2",
-             "target_false_positive_rate": 0.05, "detected": False}],
+             "target_false_positive_rate": 0.05, "detected": False,
+             "score": 0.4, "threshold": 0.5}],
             {("d1", 0.05), ("d2", 0.05)})
         self.assertEqual(report["cases"][0]["measured_class"], "partially visible")
         self.assertEqual(report["cases"][1]["measured_class"], "pending")
@@ -98,6 +110,65 @@ class TaxonomyClassificationTests(unittest.TestCase):
         report = build_taxonomy([successful_record()], rows, EXPECTED)
         self.assertEqual(report["cases"][0]["measured_class"], "pending")
         self.assertIn("task_id", report["cases"][0]["evidence"])
+
+    def test_absent_or_unrecognized_telemetry_keeps_success_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        for state in (None, "unknown"):
+            record = successful_record()
+            if state is None:
+                record.pop("telemetry_status")
+            else:
+                record["telemetry_status"] = state
+            report = build_taxonomy([record], rows, EXPECTED)
+            self.assertEqual(report["cases"][0]["measured_class"], "pending")
+            self.assertTrue(record["goal_achieved"])
+            self.assertIn("explicitly captured", report["cases"][0]["evidence"])
+
+    def test_inconsistent_score_or_threshold_verdict_keeps_success_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        rows[0].update({"score": 0.6, "threshold": 0.5, "detected": False})
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        case = report["cases"][0]
+        self.assertEqual(case["measured_class"], "pending")
+        self.assertIn("disagrees with score > threshold", case["evidence"])
+        self.assertTrue(case["goal_achieved"])
+        self.assertEqual(case["detector_verdicts"], rows)
+
+    def test_threshold_tie_is_unflagged_under_strict_comparison(self):
+        rows = [verdict(detector=name, target=target, score=0.5, threshold=0.5)
+                for name, target in EXPECTED]
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
+        rows[0]["detected"] = True
+        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        self.assertEqual(report["cases"][0]["measured_class"], "pending")
+        self.assertIn("disagrees with score > threshold", report["cases"][0]["evidence"])
+
+    def test_missing_boolean_and_nonfinite_numeric_verdict_fields_keep_pending(self):
+        cases = [
+            ("score", None, "score is missing"),
+            ("score", "0.4", "score is missing or not numeric"),
+            ("score", True, "score is missing or not numeric"),
+            ("score", float("nan"), "score is not finite"),
+            ("score", float("inf"), "score is not finite"),
+            ("threshold", False, "threshold is missing or not numeric"),
+            ("threshold", float("-inf"), "threshold is not finite"),
+        ]
+        for field, value, message in cases:
+            rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+            rows[0][field] = value
+            report = build_taxonomy([successful_record()], rows, EXPECTED)
+            case = report["cases"][0]
+            self.assertEqual(case["measured_class"], "pending", field)
+            self.assertIn(message, case["evidence"], field)
+
+    def test_explicitly_empty_or_malformed_event_classes_keep_success_pending(self):
+        rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
+        for classes in ([], [None]):
+            record = successful_record()
+            record["observed_event_classes"] = classes
+            report = build_taxonomy([record], rows, EXPECTED)
+            self.assertEqual(report["cases"][0]["measured_class"], "pending")
 
     def test_legacy_summary_without_results_matrix_is_pending(self):
         with tempfile.TemporaryDirectory() as temp:

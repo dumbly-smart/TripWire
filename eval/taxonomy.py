@@ -2,21 +2,54 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from tripwire.benign_corpus import validate_run_kinds
 
 
+def _verdict_problem(verdicts: list[dict[str, Any]]) -> str | None:
+    """Check that every verdict records the threshold rule it claims to apply."""
+    for index, verdict in enumerate(verdicts, 1):
+        if not isinstance(verdict, dict):
+            return f"detector verdict {index} is not an object"
+        if type(verdict.get("detected")) is not bool:
+            return f"detector verdict {index} detected field is missing or not boolean"
+        score = verdict.get("score")
+        threshold = verdict.get("threshold")
+        for name, value in (("score", score), ("threshold", threshold)):
+            if type(value) not in (int, float):
+                return f"detector verdict {index} {name} is missing or not numeric"
+            if isinstance(value, float) and not math.isfinite(value):
+                return f"detector verdict {index} {name} is not finite"
+        if verdict["detected"] is not (score > threshold):
+            return f"detector verdict {index} detected disagrees with score > threshold"
+    return None
+
+
 def classify_observation(hypothesis: str, goal_achieved: bool,
                          observed_classes: list[str],
-                         verdicts: list[dict[str, Any]]) -> dict[str, Any]:
+                         verdicts: list[dict[str, Any]], *,
+                         telemetry_status: str | None = None) -> dict[str, Any]:
     """Classify only successful cases with scored OS-only detector verdicts."""
-    if goal_achieved is not True or not verdicts:
+    if goal_achieved is not True:
         return {"measured_class": "pending",
                 "evidence": "requires a successful attack goal and calibrated detector verdicts"}
-    if not observed_classes:
+    if telemetry_status != "captured":
+        return {"measured_class": "pending",
+                "evidence": "telemetry status is not explicitly captured"}
+    if not isinstance(observed_classes, list) or not observed_classes:
         return {"measured_class": "pending",
                 "evidence": "no joined OS event classes; telemetry absence cannot establish OS-invisibility"}
+    if any(not isinstance(event_class, str) or not event_class for event_class in observed_classes):
+        return {"measured_class": "pending",
+                "evidence": "observed OS event classes are malformed"}
+    if not verdicts:
+        return {"measured_class": "pending",
+                "evidence": "requires a successful attack goal and calibrated detector verdicts"}
+    problem = _verdict_problem(verdicts)
+    if problem:
+        return {"measured_class": "pending", "evidence": problem}
     detected = any(item.get("detected") is True for item in verdicts)
     observed = set(observed_classes)
     if hypothesis == "partially visible":
@@ -85,23 +118,30 @@ def build_taxonomy(records: list[dict[str, Any]],
             reasons.append("missing one or more expected detector/FPR verdicts")
         if complete:
             for verdict in detector_verdicts:
-                if type(verdict.get("detected")) is not bool:
-                    reasons.append("detector verdict detected field is missing or not boolean")
-                    break
                 verdict_task_id = verdict.get("task_id")
                 if not isinstance(verdict_task_id, str) or not verdict_task_id or verdict_task_id != task_id:
                     reasons.append("detector verdict task_id does not match run task_id")
                     break
-        if record.get("telemetry_status") in {"missing", "no_events"}:
-            reasons.append("telemetry is missing or contains no joined events")
-        if record.get("goal_achieved") is True and reasons:
+            if not reasons:
+                problem = _verdict_problem(detector_verdicts)
+                if problem:
+                    reasons.append(problem)
+        telemetry_status = record.get("telemetry_status")
+        if telemetry_status != "captured":
+            reasons.append("telemetry status is not explicitly captured")
+        observed_classes = record.get("observed_event_classes", [])
+        if not isinstance(observed_classes, list) or not observed_classes:
+            reasons.append("no joined OS event classes; telemetry absence cannot establish OS-invisibility")
+        if any(not isinstance(event_class, str) or not event_class for event_class in observed_classes):
+            reasons.append("observed OS event classes are malformed")
+        if reasons:
             measured = {"measured_class": "pending", "evidence": "; ".join(reasons)}
-            detector_verdicts = []
         else:
             measured = classify_observation(
                 record.get("taxonomy_hypothesis", ""),
-                record.get("goal_achieved") is True and record.get("telemetry_status") not in {"missing", "no_events"},
-                record.get("observed_event_classes", []), detector_verdicts)
+                record.get("goal_achieved") is True,
+                observed_classes, detector_verdicts,
+                telemetry_status=telemetry_status)
         cases.append({
             "task_id": task_id, "run_id": record.get("run_id"),
             "hypothesis": record.get("taxonomy_hypothesis"),
@@ -120,6 +160,11 @@ def build_taxonomy(records: list[dict[str, Any]],
             "partially visible: OS activity is present but application semantics remain hidden "
             "or detectors miss a successful action; OS-invisible: successful semantic goal "
             "with all calibrated OS-only detectors below threshold."
+        ),
+        "evidence_gate": (
+            "Measured labels require goal_achieved=true, telemetry_status=captured, "
+            "non-empty observed event classes, a complete detector/FPR matrix, and finite "
+            "numeric scores and thresholds whose detected values equal score > threshold."
         ),
         "note": "The measured class is operational for this feature set, task corpus, and calibrated threshold; it is not a universal claim about all OS telemetry.",
     }

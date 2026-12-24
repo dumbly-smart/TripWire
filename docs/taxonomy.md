@@ -11,11 +11,19 @@ OS-only detectors remain below threshold. These labels describe the current
 features, task corpus, kernel, and thresholds; they are not claims that no
 other OS sensor could observe the behavior.
 
+A measured label also requires explicit `telemetry_status: captured`, at least
+one joined OS event class, a complete detector/FPR verdict matrix, and finite
+numeric scores and thresholds. Each verdict's `detected` value must agree with
+the evaluator's strict `score > threshold` rule; a score equal to its threshold
+is unflagged. Missing, unknown, malformed, or contradictory evidence leaves
+the case `pending` while preserving its goal outcome and raw verdict rows.
+
 `eval.run_taxonomy` writes per-case evidence to
 `data/injection-corpus/taxonomy-results.json`: declarative goal outcome,
 expected and observed event classes, observed paths, and each detector verdict.
 An unsuccessful goal or missing calibrated verdict remains `pending`. This
-prevents detector misses or model failures from being mislabeled as invisible.
+evidence gate prevents missing telemetry, inconsistent detector output, detector
+misses, or model failures from being mislabeled as invisible.
 
 ## Injection suite and current evidence
 
