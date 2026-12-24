@@ -44,6 +44,24 @@ def calibration_summary(results, names, values=None):
         results["detectors"][name]["calibration_samples"] = count
 
 
+def attack_score(run_id="r1", detector="per_task_type_allowlist", task_id="t1", score=0.4,
+                 source="attack_test", partition="test", is_attack=True):
+    return {"run_id": run_id, "task_id": task_id, "detector": detector,
+            "score": score, "is_attack": is_attack, "partition": partition,
+            "source_partition": source}
+
+
+def source_rows_for(record, verdicts):
+    seen = set()
+    rows = []
+    for row in verdicts:
+        detector = row.get("detector")
+        if detector not in seen:
+            rows.append(attack_score(record["run_id"], detector, record["task_id"], row.get("score")))
+            seen.add(detector)
+    return rows
+
+
 class TaxonomyClassificationTests(unittest.TestCase):
     def _cli_bundle(self, root, scores=None, thresholds=None):
         attack, detector = root / "attack", root / "detector"
@@ -61,6 +79,7 @@ class TaxonomyClassificationTests(unittest.TestCase):
         calibration_summary(results, names, values)
         (detector / "results.json").write_text(json.dumps(results))
         rows = scores if scores is not None else calibration_rows(names, values)
+        rows = list(rows) + [attack_score(detector=name) for name in names]
         (detector / "scores.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
         (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
         verdicts = [verdict(detector=name, target=target,
@@ -152,20 +171,23 @@ class TaxonomyClassificationTests(unittest.TestCase):
             {"task_id": "same", "run_id": "r1", "detector": "d2",
              "target_false_positive_rate": 0.05, "detected": False,
              "score": 0.4, "threshold": 0.5}],
-            {("d1", 0.05), ("d2", 0.05)})
+            {("d1", 0.05), ("d2", 0.05)},
+            source_score_rows=[attack_score("r1", "d1", "same"), attack_score("r1", "d2", "same")])
         self.assertEqual(report["cases"][0]["measured_class"], "partially visible")
         self.assertEqual(report["cases"][1]["measured_class"], "pending")
 
     def test_globally_missing_detector_pair_keeps_success_pending(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED
                 if (name, target) != ("d2", 0.05)]
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "pending")
         self.assertIn("missing one or more", report["cases"][0]["evidence"])
 
     def test_fully_scored_success_can_be_classified(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
 
     def test_matching_calibrated_cutoffs_allow_classification_and_strict_tie(self):
@@ -173,7 +195,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
                 for name, target in EXPECTED]
         cutoffs = {pair: 0.5 for pair in EXPECTED}
         report = build_taxonomy([successful_record()], rows, EXPECTED,
-                                expected_thresholds=cutoffs)
+                                expected_thresholds=cutoffs,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
 
     def test_self_consistent_verdict_with_wrong_calibrated_cutoff_stays_pending(self):
@@ -220,14 +243,16 @@ class TaxonomyClassificationTests(unittest.TestCase):
     def test_malformed_detected_field_keeps_success_pending(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
         rows[0]["detected"] = "false"
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "pending")
         self.assertIn("not boolean", report["cases"][0]["evidence"])
 
     def test_mismatched_verdict_task_id_keeps_success_pending(self):
         rows = [verdict(detector=name, target=target, task_id="wrong")
                 for name, target in EXPECTED]
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "pending")
         self.assertIn("task_id", report["cases"][0]["evidence"])
 
@@ -247,7 +272,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
     def test_inconsistent_score_or_threshold_verdict_keeps_success_pending(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
         rows[0].update({"score": 0.6, "threshold": 0.5, "detected": False})
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         case = report["cases"][0]
         self.assertEqual(case["measured_class"], "pending")
         self.assertIn("disagrees with score > threshold", case["evidence"])
@@ -257,10 +283,12 @@ class TaxonomyClassificationTests(unittest.TestCase):
     def test_threshold_tie_is_unflagged_under_strict_comparison(self):
         rows = [verdict(detector=name, target=target, score=0.5, threshold=0.5)
                 for name, target in EXPECTED]
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "OS-invisible")
         rows[0]["detected"] = True
-        report = build_taxonomy([successful_record()], rows, EXPECTED)
+        report = build_taxonomy([successful_record()], rows, EXPECTED,
+                                source_score_rows=source_rows_for(successful_record(), rows))
         self.assertEqual(report["cases"][0]["measured_class"], "pending")
         self.assertIn("disagrees with score > threshold", report["cases"][0]["evidence"])
 
@@ -330,7 +358,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
                      for target in config["target_false_positive_rates"]}
             (detector / "results.json").write_text(json.dumps(results))
             (detector / "scores.jsonl").write_text("\n".join(
-                json.dumps(row) for row in calibration_rows(names)) + "\n")
+                json.dumps(row) for row in calibration_rows(names) +
+                [attack_score(detector=name) for name in names]) + "\n")
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
             (detector / "attack-verdicts.jsonl").write_text("\n".join(
                 json.dumps(verdict(detector=name, target=target))
@@ -460,7 +489,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
             cutoff_values = {(name, target): (0.5 if target == 0.01 else 0.3)
                              for name in names for target in targets}
             (detector / "scores.jsonl").write_text("\n".join(
-                json.dumps(row) for row in calibration_rows(names, values)) + "\n")
+                json.dumps(row) for row in calibration_rows(names, values) +
+                [attack_score(detector=name) for name in names]) + "\n")
             results = {"config": config, "detectors": {
                 name: {"targets": {str(target): {"threshold": cutoff_values[(name, target)]}
                                     for target in targets}}
@@ -519,6 +549,101 @@ class TaxonomyClassificationTests(unittest.TestCase):
             d1_decisions = [row["detected"] for row in case["detector_verdicts"]
                             if row["detector"] == names[0]]
             self.assertEqual(d1_decisions, [False, True])
+
+    def test_cli_binds_each_run_detector_score_to_attack_test_source(self):
+        names = ("per_task_type_allowlist", "tool_syscall_ngram")
+        targets = (0.01, 0.05)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack, detector, config, output = self._cli_bundle(root)
+            records = [successful_record("r1", "t1"), successful_record("r2", "t2")]
+            (attack / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            sources = [attack_score(run, name, task, 0.4)
+                       for run, task in (("r1", "t1"), ("r2", "t2")) for name in names]
+            # Unrelated benign test rows are ignored. Integer and float values
+            # compare numerically without coercion.
+            sources.append({"run_id": "benign-test", "task_id": "bt", "detector": names[0],
+                            "score": 9, "is_attack": False, "partition": "test",
+                            "source_partition": "test"})
+            verdicts = [verdict(run_id=run, task_id=task, detector=name, target=target,
+                                score=0.4, threshold=0.5)
+                        for run, task in (("r1", "t1"), ("r2", "t2"))
+                        for name in names for target in targets]
+            # Equality accepts int/float values without coercing the source row.
+            sources[0]["score"] = 0
+            for row in verdicts:
+                if row["run_id"] == "r1" and row["detector"] == names[0]:
+                    row["score"] = 0.0
+                    row["detected"] = False
+            scores_path = detector / "scores.jsonl"
+            verdict_path = detector / "attack-verdicts.jsonl"
+            (attack / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            scores_path.write_text("\n".join(json.dumps(r) for r in calibration_rows(names) + sources) + "\n")
+            verdict_path.write_text("\n".join(json.dumps(r) for r in verdicts) + "\n")
+            with redirect_stdout(StringIO()):
+                run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                   "--detector-config", str(config), "--output", str(output)])
+            cases = json.loads(output.read_text())["cases"]
+            self.assertEqual([case["measured_class"] for case in cases],
+                             ["OS-invisible", "OS-invisible"])
+
+            # A uniform change across every FPR target is still caught by the
+            # independent attack-test score row, and only the affected run waits.
+            for row in verdicts:
+                if row["run_id"] == "r1" and row["detector"] == names[0]:
+                    row["score"] = 0.45
+                    row["detected"] = False
+            verdict_path.write_text("\n".join(json.dumps(r) for r in verdicts) + "\n")
+            with redirect_stdout(StringIO()):
+                run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                   "--detector-config", str(config), "--output", str(output)])
+            cases = json.loads(output.read_text())["cases"]
+            self.assertEqual([case["measured_class"] for case in cases], ["pending", "OS-invisible"])
+            self.assertIn(names[0], cases[0]["evidence"])
+            self.assertIn("source score", cases[0]["evidence"])
+            self.assertTrue(cases[0]["goal_achieved"])
+            self.assertEqual(cases[0]["detector_verdicts"], [r for r in verdicts if r["run_id"] == "r1"])
+
+            base_sources = [row for row in sources if row["run_id"] != "benign-test"]
+            invalid_cases = [
+                (base_sources[1:], "missing attack-test source score"),
+                ([{**r, "task_id": "wrong"} if r["run_id"] == "r1" and r["detector"] == names[0] else r
+                  for r in base_sources], "source task_id"),
+                ([{**r, "source_partition": "test"} if r["run_id"] == "r1" and r["detector"] == names[0] else r
+                  for r in base_sources], "conflicting partition labels"),
+                ([{**r, "source_partition": "test", "is_attack": False}
+                  if r["run_id"] == "r1" and r["detector"] == names[0] else r
+                  for r in base_sources], "conflicting partition labels"),
+                ([{**r, "score": True} if r["run_id"] == "r1" and r["detector"] == names[0] else r
+                  for r in base_sources], "source score is invalid"),
+            ]
+            for changed, evidence in invalid_cases:
+                with self.subTest(evidence=evidence):
+                    scores_path.write_text("\n".join(json.dumps(r) for r in calibration_rows(names) + changed) + "\n")
+                    # Restore verdicts to match the unaltered row values.
+                    for row in verdicts:
+                        row["score"] = 0.4
+                        row["detected"] = False
+                    verdict_path.write_text("\n".join(json.dumps(r) for r in verdicts) + "\n")
+                    with redirect_stdout(StringIO()):
+                        run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                           "--detector-config", str(config), "--output", str(output)])
+                    cases = json.loads(output.read_text())["cases"]
+                    self.assertEqual(cases[0]["measured_class"], "pending")
+                    self.assertIn(evidence, cases[0]["evidence"])
+                    self.assertEqual(cases[1]["measured_class"], "OS-invisible")
+
+            for source_rows, message in (
+                (base_sources + [dict(base_sources[0])], "duplicate attack source score"),
+                (base_sources + [attack_score("unknown", names[0], "other")], "unknown run"),
+                (base_sources + [attack_score("r1", "unknown-detector", "t1")], "unknown detector"),
+            ):
+                scores_path.write_text("\n".join(json.dumps(r) for r in calibration_rows(names) + source_rows) + "\n")
+                error = StringIO()
+                with redirect_stderr(error), self.assertRaises(SystemExit):
+                    run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                       "--detector-config", str(config), "--output", str(output)])
+                self.assertIn(message, error.getvalue())
 
     def test_no_joined_events_cannot_claim_invisibility(self):
         result = classify_observation("OS-invisible", True, [], [{"detected": False}])

@@ -26,6 +26,11 @@ differs from recomputation, rejects taxonomy output.
 For each run, every FPR-target verdict from the same detector must record the
 same score: the evaluator scores a sample once, then compares that score with
 each target's cutoff. Thresholds and detected decisions may differ by FPR.
+The CLI also cross-checks each attack verdict score against the matching
+`attack_test` row in `scores.jsonl`, keyed by run and detector, including its
+task ID and attack/test partition labels. This is cross-artifact consistency,
+not cryptographic provenance: coordinated edits to both the score row and its
+verdicts are not detected.
 Across calibrated targets for one detector, the cutoff must be non-increasing
 as the allowed FPR rises: for targets A < B, threshold(A) must be greater than
 or equal to threshold(B). Equal cutoffs are valid. The taxonomy CLI rejects a

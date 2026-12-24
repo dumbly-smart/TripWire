@@ -13,8 +13,9 @@ from eval.taxonomy import build_taxonomy
 from detectors.metrics import validate_target_false_positive_rates, threshold_at_fpr
 
 
-def _calibration(scores_path: Path, results: dict, targets: list[int | float]
-                 ) -> dict[tuple[str, int | float], float]:
+def _calibration(scores_path: Path, results: dict, targets: list[int | float],
+                 attack_run_ids: set[str] | None = None
+                 ) -> tuple[dict[tuple[str, int | float], float], list[dict]]:
     rows = read_jsonl(scores_path)
     calibration: dict[str, dict[str, tuple[str, float]]] = {
         name: {} for name in DETECTOR_NAMES
@@ -23,11 +24,25 @@ def _calibration(scores_path: Path, results: dict, targets: list[int | float]
         if not isinstance(row, dict):
             raise ValueError(f"scores.jsonl row {i} must be an object")
         run, task, detector = row.get("run_id"), row.get("task_id"), row.get("detector")
+        score = row.get("score")
+        source, part, attack = row.get("source_partition"), row.get("partition"), row.get("is_attack")
+        known_attack_run = isinstance(run, str) and run in (attack_run_ids or set())
+        claims_attack = source == "attack_test" or attack is True
+        is_known_attack_row = known_attack_run
+        if source == "attack_test" and not known_attack_run:
+            raise ValueError(f"scores.jsonl row {i} attack_test source references unknown run {run!r}")
+        if claims_attack and not known_attack_run:
+            raise ValueError(f"scores.jsonl row {i} attack source references unknown run {run!r}")
+        if is_known_attack_row:
+            if not isinstance(detector, str) or detector not in DETECTOR_NAMES:
+                raise ValueError(f"scores.jsonl row {i} attack source has unknown detector {detector!r}")
+            continue
+        if claims_attack and (not isinstance(detector, str) or detector not in DETECTOR_NAMES):
+            raise ValueError(f"scores.jsonl row {i} attack source has unknown detector {detector!r}")
         if not isinstance(run, str) or not run or not isinstance(task, str) or not task:
             raise ValueError(f"scores.jsonl row {i} requires nonempty run_id and task_id")
         if not isinstance(detector, str) or detector not in calibration:
             raise ValueError(f"scores.jsonl row {i} has unknown detector {detector!r}")
-        score = row.get("score")
         try:
             finite = (not isinstance(score, bool) and isinstance(score, (int, float))
                       and math.isfinite(score))
@@ -37,7 +52,6 @@ def _calibration(scores_path: Path, results: dict, targets: list[int | float]
             raise ValueError(f"scores.jsonl row {i} has invalid score")
         if type(row.get("is_attack")) is not bool:
             raise ValueError(f"scores.jsonl row {i} has invalid is_attack")
-        source, part, attack = row.get("source_partition"), row.get("partition"), row["is_attack"]
         if (source not in ("train", "calibration", "test", "attack_test") or
                 part not in ("train", "calibration", "test")):
             raise ValueError(f"scores.jsonl row {i} has unrecognized partition labels")
@@ -72,7 +86,7 @@ def _calibration(scores_path: Path, results: dict, targets: list[int | float]
         scores = [score for _, score in calibration[name].values()]
         for target in targets:
             recomputed[(name, target)] = threshold_at_fpr(scores, target)
-    return recomputed
+    return recomputed, rows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,8 +101,11 @@ def main(argv: list[str] | None = None) -> int:
     detector_dir = args.detector_dir or args.attack_dir / "detector-eval"
     output = args.output or args.attack_dir / "taxonomy-results.json"
     try:
+        records = None
         expected_pairs = None
         expected_thresholds = None
+        score_rows = None
+        scores_path = detector_dir / "scores.jsonl"
         matrix_reason = "matching detector-eval/results.json is missing; detector/FPR completeness cannot be established"
         results_path = detector_dir / "results.json"
         if results_path.exists():
@@ -129,9 +146,11 @@ def main(argv: list[str] | None = None) -> int:
                             f"target FPR {lower_target} has threshold {lower_threshold}, but "
                             f"target FPR {higher_target} has threshold {higher_threshold}"
                         )
-            scores_path = detector_dir / "scores.jsonl"
             if scores_path.exists():
-                recomputed = _calibration(scores_path, results, targets)
+                records = read_jsonl(args.attack_dir / "runs.jsonl")
+                attack_run_ids = {record.get("run_id") for record in records if isinstance(record, dict)
+                                  and isinstance(record.get("run_id"), str) and record.get("run_id")}
+                recomputed, score_rows = _calibration(scores_path, results, targets, attack_run_ids)
                 for name in DETECTOR_NAMES:
                     for target in targets:
                         target_record = result_detectors[name]["targets"][str(target)]
@@ -149,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
                                 f"stored threshold {stored}, recomputed cutoff {recomputed[(name, target)]}"
                             )
             else:
+                score_rows = None
                 matrix_reason = "detector-eval/scores.jsonl is missing; calibrated cutoff provenance cannot be verified"
             expected_pairs = ({(name, target) for name in DETECTOR_NAMES for target in targets}
                               if scores_path.exists() else None)
@@ -163,10 +183,11 @@ def main(argv: list[str] | None = None) -> int:
                     )
             if scores_path.exists():
                 matrix_reason = None
-        records = read_jsonl(args.attack_dir / "runs.jsonl")
         verdicts = read_jsonl(detector_dir / "attack-verdicts.jsonl")
+        if records is None:
+            records = read_jsonl(args.attack_dir / "runs.jsonl")
         report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason,
-                                expected_thresholds)
+                                expected_thresholds, score_rows if results_path.exists() and scores_path.exists() else None)
         output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                           encoding="utf-8")
     except Exception as exc:

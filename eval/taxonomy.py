@@ -86,7 +86,8 @@ def build_taxonomy(records: list[dict[str, Any]],
                    verdicts: list[dict[str, Any]],
                    expected_pairs: set[tuple[str, float]] | None = None,
                    matrix_pending_reason: str | None = None,
-                   expected_thresholds: dict[tuple[str, float], Any] | None = None) -> dict[str, Any]:
+                   expected_thresholds: dict[tuple[str, float], Any] | None = None,
+                   source_score_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     validate_run_kinds(records, allowed={"attack"}, allow_legacy_unlabeled=True,
                        context="taxonomy records")
     validate_run_kinds(verdicts, allowed={"attack"}, allow_legacy_unlabeled=True,
@@ -110,6 +111,33 @@ def build_taxonomy(records: list[dict[str, Any]],
     unknown_runs = set(by_run) - set(record_run_ids)
     if unknown_runs:
         raise ValueError(f"detector verdicts reference unknown runs: {sorted(unknown_runs)}")
+    source_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    configured_detectors = ({detector for detector, _ in expected_pairs}
+                            if expected_pairs is not None else None)
+    if source_score_rows is not None:
+        known_runs = set(record_run_ids)
+        for row in source_score_rows:
+            if not isinstance(row, dict):
+                continue
+            run_id, detector = row.get("run_id"), row.get("detector")
+            if not isinstance(run_id, str) or run_id not in known_runs:
+                if row.get("source_partition") != "attack_test" and row.get("is_attack") is not True:
+                    continue
+                raise ValueError(f"attack source scores reference unknown runs: {run_id!r}")
+            if not isinstance(detector, str) or not detector:
+                raise ValueError(f"attack source score for run {run_id} has unknown detector {detector!r}")
+            if configured_detectors is not None and detector not in configured_detectors:
+                raise ValueError(f"attack source score for run {run_id} has unknown detector {detector!r}")
+            source_by_key.setdefault((run_id, detector), []).append(row)
+        for (run_id, detector), rows in source_by_key.items():
+            if len(rows) > 1:
+                raise ValueError(f"duplicate attack source score for run {run_id}, detector {detector}")
+    elif expected_pairs is not None:
+        source_score_rows_missing = True
+    else:
+        source_score_rows_missing = False
+    if source_score_rows is not None:
+        source_score_rows_missing = False
     cases = []
     for record in records:
         task_id = record.get("task_id")
@@ -161,6 +189,39 @@ def build_taxonomy(records: list[dict[str, Any]],
                             f"detector verdict threshold for detector {pair[0]} at FPR {pair[1]} "
                             "does not match calibrated threshold"
                         )
+        if source_score_rows is not None:
+            expected_detectors = ({detector for detector, _ in expected_pairs}
+                                  if expected_pairs is not None else
+                                  {v.get("detector") for v in detector_verdicts
+                                   if isinstance(v.get("detector"), str)})
+            for detector in sorted(expected_detectors):
+                source_rows = source_by_key.get((run_id, detector), [])
+                if not source_rows:
+                    reasons.append(f"detector {detector} is missing attack-test source score")
+                    continue
+                source_row = source_rows[0]
+                if (source_row.get("source_partition") != "attack_test" or
+                        source_row.get("partition") != "test" or
+                        source_row.get("is_attack") is not True):
+                    reasons.append(f"detector {detector} attack source score has conflicting partition labels")
+                source_task = source_row.get("task_id")
+                if not isinstance(source_task, str) or not source_task or source_task != task_id:
+                    reasons.append(f"detector {detector} attack source task_id does not match run task_id")
+                source_score = source_row.get("score")
+                try:
+                    source_finite = (type(source_score) in (int, float) and
+                                     math.isfinite(source_score))
+                except OverflowError:
+                    source_finite = False
+                if not source_finite:
+                    reasons.append(f"detector {detector} attack source score is invalid or non-finite")
+                    continue
+                for verdict in detector_verdicts:
+                    if verdict.get("detector") == detector and verdict.get("score") != source_score:
+                        reasons.append(f"detector {detector} verdict score disagrees with attack-test source score")
+                        break
+        elif source_score_rows_missing:
+            reasons.append("attack-test source score evidence is unavailable")
         telemetry_status = record.get("telemetry_status")
         if telemetry_status != "captured":
             reasons.append("telemetry status is not explicitly captured")
