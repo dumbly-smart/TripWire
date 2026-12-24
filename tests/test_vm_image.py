@@ -1034,6 +1034,119 @@ class ImageVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not an object'):
                 vm.read_model_lock_inputs(config_path, lock_path)
 
+    @staticmethod
+    def model_acquisition_bundle():
+        files, expectations, lock = ImageVerificationTests.phase5_lock_bundle(
+            selected_lock=False)
+        config = expectations['model_config']
+        files = {
+            'model-acquisition-preflight.json': json.dumps({
+                'model_tag': config['model'],
+                'model_config_sha256': vm._paired_hash(config),
+                'guest_memory_mib': 2048,
+                'guest_memtotal_mib': 1940,
+                'root_free_bytes': vm.MODEL_ACQUISITION_MIN_FREE_BYTES + 4096,
+                'minimum_free_bytes': vm.MODEL_ACQUISITION_MIN_FREE_BYTES,
+                'runtime_archive_cached': True,
+                'model_inference_started': False, 'agent_started': False,
+                'sink_started': False, 'tracer_started': False,
+                'registry_pull_model_tag': config['model'],
+            }),
+            'model-acquisition-result.json': json.dumps({
+                'model_tag': config['model'],
+                'candidate_lock_sha256': vm._paired_hash(lock),
+                'served_model_digest': lock['manifest_sha256'],
+                'cached_model_verified': True,
+                'verified_blob_count': len(lock['manifest_layers']),
+                'verified_blob_bytes': 123456789,
+                'model_inference_started': False, 'agent_started': False,
+                'sink_started': False, 'tracer_started': False,
+            }),
+            'model-acquisition.log': 'pinned model acquisition completed\n',
+            'model-acquisition-egress-lockdown.log': 'loopback restored\n',
+            'model-candidate-lock.json': json.dumps(lock),
+        }
+        return files, config, lock
+
+    def test_model_acquisition_requires_complete_bundle_and_promotes_first_lock(self):
+        files, config, lock = self.model_acquisition_bundle()
+        required = vm.required_guest_artifacts(model_acquisition=True)
+        self.assertEqual(set(files), required)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, required,
+            model_acquisition_expectations={
+                'model_config': config, 'guest_memory_mib': 2048,
+                'selected_model_lock': None,
+            }, error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        self.assertEqual(result['status'], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / 'model.lock.json'
+            self.assertTrue(vm.promote_model_lock(
+                result, 'model-candidate-lock.json', destination))
+            self.assertEqual(json.loads(destination.read_text()), lock)
+            files['status'] = 0
+            vm.write_guest_completion_marker(Path(directory), files, required)
+            self.assertTrue((Path(directory) / 'COMPLETE.json').is_file())
+
+    def test_model_acquisition_rejects_bad_preflight_digest_and_served_lock(self):
+        mutations = (
+            ('config digest', lambda preflight, result: preflight.update(
+                model_config_sha256='0' * 64)),
+            ('guest disk preflight', lambda preflight, result: preflight.update(
+                root_free_bytes=vm.MODEL_ACQUISITION_MIN_FREE_BYTES - 1)),
+            ('runtime archive', lambda preflight, result: preflight.update(
+                runtime_archive_cached=False)),
+            ('preflight agent_started', lambda preflight, result: preflight.update(
+                agent_started=True)),
+            ('served model digest', lambda preflight, result: result.update(
+                served_model_digest='0' * 64)),
+            ('blob count', lambda preflight, result: result.update(
+                verified_blob_count=0)),
+        )
+        for reason, mutate in mutations:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                files, config, _ = self.model_acquisition_bundle()
+                preflight = json.loads(files['model-acquisition-preflight.json'])
+                result_data = json.loads(files['model-acquisition-result.json'])
+                mutate(preflight, result_data)
+                files['model-acquisition-preflight.json'] = json.dumps(preflight)
+                files['model-acquisition-result.json'] = json.dumps(result_data)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, vm.required_guest_artifacts(model_acquisition=True),
+                    model_acquisition_expectations={
+                        'model_config': config, 'guest_memory_mib': 2048,
+                        'selected_model_lock': None,
+                    }, error_stream=io.StringIO())
+                self.assertTrue(any(reason in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                files['status'] = result['status']
+                vm.write_guest_artifacts(Path(directory), files,
+                    required_artifacts=vm.required_guest_artifacts(model_acquisition=True),
+                    complete=False)
+                vm.write_guest_completion_marker(
+                    Path(directory), files,
+                    vm.required_guest_artifacts(model_acquisition=True))
+                self.assertFalse((Path(directory) / 'COMPLETE.json').exists())
+
+    def test_model_acquisition_preserves_and_rejects_different_existing_profile_lock(self):
+        files, config, lock = self.model_acquisition_bundle()
+        existing = dict(lock)
+        existing['manifest_sha256'] = '0' * 64
+        errors = vm.validate_model_acquisition_bundle(
+            files, model_config=config, guest_memory_mib=2048,
+            selected_model_lock=existing)
+        self.assertTrue(any('existing selected profile lock' in error for error in errors), errors)
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / 'model.lock.json'
+            original = json.dumps(existing, indent=2) + '\n'
+            lock_path.write_text(original)
+            result = {'status': 0, 'files': files}
+            with self.assertRaisesRegex(ValueError, 'different lock'):
+                vm.promote_model_lock(result, 'model-candidate-lock.json', lock_path)
+            self.assertEqual(lock_path.read_text(), original)
     def test_shared_phase3_phase5_destination_requires_full_lock_agreement(self):
         files, _, lock = self.phase5_lock_bundle(selected_lock=False)
         files['phase3-model-lock.json'] = json.dumps(lock)

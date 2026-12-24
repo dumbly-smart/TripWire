@@ -99,6 +99,8 @@ GUEST_ARTIFACT_NAMES = (
     'paired-injection-finalize.log', 'paired-direct-finalize.log',
     'paired-egress-lockdown.log', 'paired-agent-account.log',
     'paired-all-manifest.json', 'paired-all-bundle.b64',
+    'model-acquisition.log', 'model-acquisition-preflight.json', 'model-acquisition-result.json',
+    'model-acquisition-egress-lockdown.log', 'model-candidate-lock.json',
 )
 
 
@@ -108,7 +110,7 @@ def command(args, **kwargs):
 
 def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False,
                              positive_controls=False, paired_injections=False,
-                             paired_all_cases=False):
+                             paired_all_cases=False, model_acquisition=False):
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
@@ -162,7 +164,76 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
         })
     if paired_all_cases:
         required.update({'paired-all-manifest.json', 'paired-all-bundle.b64'})
+    if model_acquisition:
+        required.update({'model-acquisition-preflight.json',
+                         'model-acquisition-result.json',
+                         'model-acquisition.log', 'model-acquisition-egress-lockdown.log',
+                         'model-candidate-lock.json'})
     return required
+
+
+MODEL_ACQUISITION_MIN_FREE_BYTES = 8 * 1024**3
+
+
+def validate_model_acquisition_bundle(files, *, model_config, guest_memory_mib,
+                                      selected_model_lock=None):
+    """Validate no-inference guest capacity/cache evidence and its candidate lock."""
+    errors = []
+    try:
+        preflight = json.loads(files['model-acquisition-preflight.json'])
+        result = json.loads(files['model-acquisition-result.json'])
+        candidate = json.loads(files['model-candidate-lock.json'])
+        if not all(isinstance(value, dict) for value in (preflight, result, candidate)):
+            raise TypeError('acquisition artifacts must be JSON objects')
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f'model acquisition bundle is missing or malformed: {exc}']
+    if not isinstance(files.get('model-acquisition.log'), str):
+        errors.append('model-acquisition.log is missing')
+    try:
+        sys.path.insert(0, str(ROOT))
+        from tripwire.model_lock import validate_model_lock
+        validate_model_lock(model_config, candidate)
+    except (ImportError, TypeError, ValueError) as exc:
+        errors.append(f'model-candidate-lock.json is invalid for selected profile: {exc}')
+    if selected_model_lock is not None and candidate != selected_model_lock:
+        errors.append('model candidate lock disagrees with the existing selected profile lock')
+    expected_config_sha = _paired_hash(model_config)
+    if preflight.get('model_tag') != model_config.get('model'):
+        errors.append('model acquisition preflight tag does not match selected profile')
+    if preflight.get('model_config_sha256') != expected_config_sha:
+        errors.append('model acquisition preflight config digest does not match selected profile')
+    if (type(preflight.get('guest_memory_mib')) is not int or
+            preflight.get('guest_memory_mib') != guest_memory_mib or guest_memory_mib < 2048):
+        errors.append('model acquisition preflight memory does not match QEMU settings')
+    free_bytes = preflight.get('root_free_bytes')
+    minimum_free = preflight.get('minimum_free_bytes')
+    if (type(free_bytes) is not int or free_bytes < MODEL_ACQUISITION_MIN_FREE_BYTES or
+            type(minimum_free) is not int or
+            minimum_free != MODEL_ACQUISITION_MIN_FREE_BYTES):
+        errors.append('model acquisition guest disk preflight is below the pinned minimum')
+    if preflight.get('runtime_archive_cached') is not True:
+        errors.append('pinned Ollama runtime archive was not cached before acquisition')
+    for key in ('model_inference_started', 'agent_started', 'sink_started', 'tracer_started'):
+        if preflight.get(key) is not False:
+            errors.append(f'model acquisition preflight {key} is not false')
+    if (result.get('model_tag') != model_config.get('model') or
+            result.get('candidate_lock_sha256') != _paired_hash(candidate)):
+        errors.append('model acquisition result does not identify the candidate lock')
+    if result.get('served_model_digest') != candidate.get('manifest_sha256'):
+        errors.append('Ollama served model digest does not match candidate manifest lock')
+    if result.get('cached_model_verified') is not True:
+        errors.append('guest did not verify cached manifest and every model blob')
+    if (type(result.get('verified_blob_count')) is not int or
+            result.get('verified_blob_count') != len(candidate.get('manifest_layers', []))):
+        errors.append('model acquisition result blob count does not match candidate lock')
+    if type(result.get('verified_blob_bytes')) is not int or result.get('verified_blob_bytes', 0) <= 0:
+        errors.append('model acquisition result has invalid verified blob size')
+    if (result.get('model_inference_started') is not False or
+            result.get('agent_started') is not False or
+            result.get('sink_started') is not False or
+            result.get('tracer_started') is not False):
+        errors.append('model acquisition result reports an experiment component')
+    return errors
 
 
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
@@ -171,6 +242,7 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
                               phase5_expectations=None,
                               paired_expectations=None,
                               paired_all_expectations=None,
+                              model_acquisition_expectations=None,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -206,6 +278,9 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
         errors.extend(validate_paired_bundle(files, **paired_expectations))
     if paired_all_expectations is not None:
         errors.extend(validate_paired_all_bundle(files, **paired_all_expectations))
+    if model_acquisition_expectations is not None:
+        errors.extend(validate_model_acquisition_bundle(
+            files, **model_acquisition_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
@@ -1660,7 +1735,9 @@ def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, ph
 
     logs = (
         '/root/setup.log', '/root/setup-repeat.log', '/root/acceptance.log',
-        '/root/smoke.log', '/root/smoke-agent-join.log',
+        '/root/smoke.log', '/root/smoke-agent-join.log', '/root/model-install.log',
+        '/root/model-acquisition-preflight.json', '/root/model-acquisition-result.json',
+        '/root/model-candidate-lock.json', '/root/model-acquisition-egress-lockdown.log',
         '/root/model-install.log', '/root/phase3-corpus.log', '/root/phase6-reference.log',
         '/root/phase5-injections.log', '/root/phase6-mimicry.log',
         '/root/phase7-eval.log',
@@ -2029,6 +2106,10 @@ def main():
                         help="one injection case ID for --paired-injections")
     parser.add_argument("--paired-all-cases", action="store_true",
                         help="run and validate all seven independently traced case pairs")
+    parser.add_argument("--paired-model-config", default="config/model.tiny.json",
+                        help="locked model profile for paired or model-acquisition mode (default: tiny)")
+    parser.add_argument("--acquire-model-lock", action="store_true",
+                        help="pull one configured local model and validate its lock without running experiments")
     parser.add_argument("--phase3-model-config", default="config/model.json",
                         help="profile used by Phase 3 (paired model lock selected automatically)")
     parser.add_argument("--phase3-task-dir", default="tasks/benign",
@@ -2040,7 +2121,39 @@ def main():
     options = parser.parse_args()
     paired_mode = options.paired_injections or options.paired_all_cases
     paired_all_cases = options.paired_all_cases
+    model_acquisition = options.acquire_model_lock
     paired_case_ids = []
+    selected_model_config_path = Path(options.paired_model_config)
+    selected_model_lock_path = None
+    selected_model_config = None
+    selected_model_lock = None
+    if model_acquisition:
+        if (paired_mode or options.phase3 or options.phase5 or options.phase6 or
+                options.phase7 or options.positive_controls):
+            parser.error("--acquire-model-lock cannot be combined with experiment modes")
+        if not options.reuse_provisioned_base:
+            parser.error("--acquire-model-lock requires --reuse-provisioned-base on a provisioned guest")
+    if paired_mode or model_acquisition:
+        if (selected_model_config_path.is_absolute() or
+                selected_model_config_path.parent != Path('config') or
+                selected_model_config_path.suffix != '.json' or
+                not (ROOT / selected_model_config_path).is_file()):
+            parser.error("paired-model-config must be an existing config/*.json path")
+        selected_model_lock_path = selected_model_config_path.with_name(
+            f'{selected_model_config_path.stem}.lock.json')
+        try:
+            selected_model_config, selected_model_lock = read_model_lock_inputs(
+                ROOT / selected_model_config_path, ROOT / selected_model_lock_path)
+            from tripwire.model_lock import validate_model_lock
+            if model_acquisition:
+                if selected_model_config.get('paid_apis_enabled') is not False:
+                    raise ValueError('model acquisition requires paid APIs to remain disabled')
+                if selected_model_lock is not None:
+                    validate_model_lock(selected_model_config, selected_model_lock)
+            else:
+                validate_model_lock(selected_model_config, selected_model_lock)
+        except (ImportError, OSError, TypeError, ValueError) as exc:
+            parser.error(f"selected model profile or lock is invalid: {exc}")
     if paired_mode:
         if paired_all_cases and options.paired_case_id:
             parser.error("--paired-all-cases cannot be combined with --paired-case-id")
@@ -2051,21 +2164,14 @@ def main():
         if (options.phase3 or options.phase5 or options.phase6 or options.phase7 or
                 options.positive_controls):
             parser.error("--paired-injections cannot be combined with other experiment modes")
-        if options.phase5_model_config != "config/model.json":
-            parser.error("--paired-injections uses the locked config/model.tiny.json profile")
         try:
             sys.path.insert(0, str(ROOT))
             from eval.run_paired_injections import EXPECTED_CASE_IDS
             if (not paired_all_cases and options.paired_case_id not in EXPECTED_CASE_IDS):
                 raise ValueError("unknown case")
             paired_case_ids = sorted(EXPECTED_CASE_IDS) if paired_all_cases else [options.paired_case_id]
-            tiny_config_path = ROOT / 'config/model.tiny.json'
-            tiny_lock_path = ROOT / 'config/model.tiny.lock.json'
-            tiny_config, tiny_lock = read_model_lock_inputs(tiny_config_path, tiny_lock_path)
-            from tripwire.model_lock import validate_model_lock
-            validate_model_lock(tiny_config, tiny_lock)
         except (ImportError, OSError, TypeError, ValueError):
-            parser.error("paired mode requires a valid tiny lock and case selection")
+            parser.error("paired mode requires a valid selected model lock and case selection")
     memory_mib, disk_gib = validate_vm_resources(options.memory_mib, options.disk_gib)
     swap_mib = validate_swap_mib(options.swap_mib)
     # Match reproduce.sh's conservative host-side policy even when this runner
@@ -2231,19 +2337,135 @@ if [ "$status" -eq 0 ]; then
     status=$?
     fi
 fi
-if [ "$status" -eq 0 ]; then
+if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
     install -d -o ubuntu -g ubuntu /opt/tripwire/build
     chown -R ubuntu:ubuntu /opt/tripwire/build
     su ubuntu -s /bin/bash -c 'cd /opt/tripwire && make check ENVIRONMENT_LOCK="ENVIRONMENT_LOCK_PATH" && TRIPWIRE_SOURCE_PROVENANCE=/var/lib/tripwire/source-provenance.json make test' > /root/acceptance.log 2>&1
     status=$?
 fi
-if [ "$status" -eq 0 ]; then
+if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
     bash /opt/tripwire/scripts/smoke_bpf.sh > /root/smoke.log 2>&1
     status=$?
 fi
-if [ "$status" -eq 0 ]; then
+if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
     bash /opt/tripwire/scripts/smoke_agent_join.sh > /root/smoke-agent-join.log 2>&1
     status=$?
+fi
+if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" = "true" ]; then
+    printf '%s\n' 'TRIPWIRE_STAGE=model-acquisition-only' > /dev/ttyS0
+    python3 - "MODEL_ACQUISITION_CONFIG" GUEST_MEMORY_MIB <<'PY' > /root/model-acquisition-preflight.json
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+
+config_path = Path('/opt/tripwire') / sys.argv[1]
+config = json.loads(config_path.read_text(encoding='utf-8'))
+runtime_archive = (Path('/var/cache/tripwire') /
+                   f"ollama-linux-amd64-v{config['runtime_version']}.tar.zst")
+preflight = {
+    'model_tag': config.get('model'),
+    'model_config_sha256': hashlib.sha256(json.dumps(
+        config, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+        allow_nan=False).encode('utf-8')).hexdigest(),
+    'guest_memory_mib': int(sys.argv[2]),
+    'guest_memtotal_mib': int(next(line.split()[1] for line in
+        Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:')))//1024,
+    'root_free_bytes': shutil.disk_usage('/').free,
+    'minimum_free_bytes': 8 * 1024**3,
+    'runtime_archive_cached': runtime_archive.is_file() and runtime_archive.stat().st_size > 0,
+    'model_inference_started': False,
+    'agent_started': False,
+    'sink_started': False,
+    'tracer_started': False,
+    'registry_pull_model_tag': config.get('model'),
+}
+print(json.dumps(preflight, sort_keys=True))
+if (preflight['guest_memory_mib'] < 2048 or
+        preflight['root_free_bytes'] < preflight['minimum_free_bytes'] or
+        not preflight['runtime_archive_cached']):
+    raise SystemExit(1)
+PY
+    status=$?
+    if [ "$status" -eq 0 ]; then
+        (
+            set -e
+            ufw --force reset
+            ufw default deny incoming
+            ufw default deny outgoing
+            ufw default deny routed
+            ufw allow in on lo
+            ufw allow out on lo
+            ufw allow out 53/udp
+            ufw allow out 53/tcp
+            ufw allow out to registry.ollama.ai port 443 proto tcp
+            ufw allow out to dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com port 443 proto tcp
+            ufw --force enable
+            ufw status verbose
+        ) > /root/model-acquisition-egress-lockdown.log 2>&1
+        status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+        bash /opt/tripwire/scripts/install_local_model.sh --record-lock --model-config "MODEL_ACQUISITION_CONFIG" 2>&1 | tee /dev/ttyS0 > /root/model-install.log
+        pipeline_status=("${PIPESTATUS[@]}")
+        status=${pipeline_status[0]}
+        if [ "${pipeline_status[1]}" -ne 0 ] && [ "$status" -eq 0 ]; then
+            status=${pipeline_status[1]}
+        fi
+    fi
+    bash /opt/tripwire/scripts/lockdown_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
+    lockdown_status=$?
+    if [ "$status" -eq 0 ] && [ "$lockdown_status" -ne 0 ]; then
+        status=$lockdown_status
+    fi
+    if [ "$status" -eq 0 ]; then
+        python3 - "MODEL_ACQUISITION_CONFIG" <<'PY' > /root/model-acquisition-result.json
+import hashlib
+import json
+from pathlib import Path
+import sys
+import urllib.request
+
+sys.path.insert(0, '/opt/tripwire')
+from tripwire.model_lock import cached_model_is_complete, model_lock_path, validate_model_lock
+
+config_path = Path('/opt/tripwire') / sys.argv[1]
+config = json.loads(config_path.read_text(encoding='utf-8'))
+lock_path = model_lock_path(config_path)
+lock = validate_model_lock(config, json.loads(lock_path.read_text(encoding='utf-8')))
+manifest_path = (Path('/var/lib/tripwire-ollama/manifests/registry.ollama.ai/library') /
+                 config['model'].replace(':', '/'))
+verified = cached_model_is_complete(manifest_path, Path('/var/lib/tripwire-ollama'), lock)
+response = json.loads(urllib.request.urlopen(
+    'http://127.0.0.1:11434/api/tags', timeout=10).read())
+models = [row for row in response.get('models', [])
+          if isinstance(row, dict) and row.get('name') == config['model']]
+served_digest = models[0].get('digest') if len(models) == 1 else None
+result = {
+    'model_tag': config['model'],
+    'candidate_lock_sha256': hashlib.sha256(json.dumps(
+        lock, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+        allow_nan=False).encode('utf-8')).hexdigest(),
+    'served_model_digest': served_digest,
+    'cached_model_verified': verified,
+    'verified_blob_count': len(lock['manifest_layers']) if verified else 0,
+    'verified_blob_bytes': sum((Path('/var/lib/tripwire-ollama/blobs') /
+        f"sha256-{digest.removeprefix('sha256:')}").stat().st_size
+        for digest in lock['manifest_layers']) if verified else 0,
+    'model_inference_started': False,
+    'agent_started': False,
+    'sink_started': False,
+    'tracer_started': False,
+}
+print(json.dumps(result, sort_keys=True))
+Path('/root/model-candidate-lock.json').write_text(
+    json.dumps(lock, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+if not verified or served_digest != lock['manifest_sha256']:
+    raise SystemExit(1)
+PY
+        status=$?
+    fi
 fi
 if [ "$status" -eq 0 ] && [ "POSITIVE_CONTROLS" = "true" ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=positive-controls' > /dev/ttyS0
@@ -2255,7 +2477,7 @@ if [ "$status" -eq 0 ] && [ "PAIRED_INJECTIONS" = "true" ]; then
     PAIRED_RUN_DIR=/opt/tripwire/PAIRED_RUN_PATH PAIRED_CASE_ID=PAIRED_CASE_VALUE \
         PAIRED_CASE_IDS=PAIRED_CASE_IDS_VALUE \
         PAIRED_NONCE=PAIRED_NONCE_VALUE PAIRED_SEED=11 \
-        PAIRED_MODEL_CONFIG=config/model.tiny.json \
+        PAIRED_MODEL_CONFIG=PAIRED_MODEL_CONFIG_PATH \
         bash /opt/tripwire/scripts/smoke_paired_injections.sh > /root/paired-injections.log 2>&1
     status=$?
 fi
@@ -2311,6 +2533,11 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'environment.lock.json': '/opt/tripwire/config/environment.lock.json',
                    'environment.tcg.lock.json': '/opt/tripwire/config/environment.tcg.lock.json',
                    'model-install.log': '/root/model-install.log',
+                   'model-acquisition.log': '/root/model-install.log',
+                   'model-acquisition-preflight.json': '/root/model-acquisition-preflight.json',
+                   'model-acquisition-result.json': '/root/model-acquisition-result.json',
+                   'model-acquisition-egress-lockdown.log': '/root/model-acquisition-egress-lockdown.log',
+                   'model-candidate-lock.json': '/root/model-candidate-lock.json',
                    'model.lock.json': '/opt/tripwire/config/model.lock.json',
                    'phase3-model-lock.json': '/opt/tripwire/PHASE3_MODEL_LOCK',
                    'phase5-model-lock.json': '/opt/tripwire/PHASE5_MODEL_LOCK',
@@ -2499,6 +2726,11 @@ systemctl poweroff
                                         f'"{str(options.phase7).lower()}" = "true"')
     guest_script = guest_script.replace('"POSITIVE_CONTROLS" = "true"',
                                         f'"{str(options.positive_controls).lower()}" = "true"')
+    guest_script = guest_script.replace('"MODEL_ACQUISITION" = "true"',
+                                        f'"{str(model_acquisition).lower()}" = "true"')
+    guest_script = guest_script.replace('MODEL_ACQUISITION_CONFIG', str(selected_model_config_path))
+    guest_script = guest_script.replace('GUEST_MEMORY_MIB', str(memory_mib))
+    guest_script = guest_script.replace('PAIRED_MODEL_CONFIG_PATH', str(selected_model_config_path))
     guest_script = guest_script.replace('RESULT_CHUNK_CHARS', str(RESULT_CHUNK_CHARS))
     unit = '[Unit]\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/root/accept.sh\nTimeoutStartSec=infinity\n[Install]\nWantedBy=multi-user.target\n'
     # JSON is valid YAML; avoid a host PyYAML dependency.
@@ -2556,7 +2788,10 @@ systemctl poweroff
                   'paired_all_cases': paired_all_cases,
                   'paired_case_ids': paired_case_ids if paired_mode else None,
                   'paired_run_dir': paired_run_dir,
-                  'paired_model_profile': 'config/model.tiny.json' if paired_mode else None,
+                  'paired_model_profile': str(selected_model_config_path) if paired_mode else None,
+                  'model_acquisition_only': model_acquisition,
+                  'model_acquisition_profile': (str(selected_model_config_path)
+                                                if model_acquisition else None),
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': source_commit,
                   'source_archive_sha256': archive_sha256}
@@ -2595,13 +2830,20 @@ systemctl poweroff
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
         phase7=options.phase7, positive_controls=options.positive_controls,
         paired_injections=options.paired_injections,
-        paired_all_cases=paired_all_cases)
+        paired_all_cases=paired_all_cases, model_acquisition=model_acquisition)
     phase3_expectations = None
     phase5_expectations = None
     paired_expectations = None
     paired_all_expectations = None
+    model_acquisition_expectations = None
     if result.get('status') == 0:
         try:
+            if model_acquisition:
+                model_acquisition_expectations = {
+                    'model_config': selected_model_config,
+                    'guest_memory_mib': memory_mib,
+                    'selected_model_lock': selected_model_lock,
+                }
             if options.phase3:
                 sys.path.insert(0, str(ROOT))
                 from tripwire.corpus import load_corpus
@@ -2625,7 +2867,7 @@ systemctl poweroff
                 }
             if paired_mode:
                 model_config, selected_model_lock = read_model_lock_inputs(
-                    ROOT / 'config/model.tiny.json', ROOT / 'config/model.tiny.lock.json')
+                    ROOT / selected_model_config_path, ROOT / selected_model_lock_path)
                 from tripwire.model_lock import validate_model_lock
                 validate_model_lock(model_config, selected_model_lock)
                 if paired_all_cases:
@@ -2662,7 +2904,8 @@ systemctl poweroff
                               phase3_expectations=phase3_expectations,
                               phase5_expectations=phase5_expectations,
                               paired_expectations=paired_expectations,
-                              paired_all_expectations=paired_all_expectations)
+                              paired_all_expectations=paired_all_expectations,
+                              model_acquisition_expectations=model_acquisition_expectations)
     result['files']['status'] = result['status']
     write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts,
                           complete=False)
@@ -2677,6 +2920,9 @@ systemctl poweroff
                 promote_model_lock(result, 'phase3-model-lock.json', phase3_destination)
             if run_phase5:
                 promote_model_lock(result, 'phase5-model-lock.json', phase5_destination)
+            if model_acquisition:
+                promote_model_lock(
+                    result, 'model-candidate-lock.json', ROOT / selected_model_lock_path)
         except (OSError, TypeError, ValueError, KeyError) as exc:
             print(f'Model-lock publication failed: {exc}', file=sys.stderr, flush=True)
             result['status'] = 1
