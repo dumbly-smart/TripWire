@@ -108,6 +108,13 @@ def command(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def replace_guest_mode_flag(script, name, enabled):
+    """Resolve both positive and negative shell tests for a template flag."""
+    value = str(bool(enabled)).lower()
+    script = script.replace(f'"{name}" = "true"', f'"{value}" = "true"')
+    return script.replace(f'"{name}" != "true"', f'"{value}" != "true"')
+
+
 def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False,
                              positive_controls=False, paired_injections=False,
                              paired_all_cases=False, model_acquisition=False):
@@ -2727,8 +2734,8 @@ systemctl poweroff
                                         f'"{str(options.phase7).lower()}" = "true"')
     guest_script = guest_script.replace('"POSITIVE_CONTROLS" = "true"',
                                         f'"{str(options.positive_controls).lower()}" = "true"')
-    guest_script = guest_script.replace('"MODEL_ACQUISITION" = "true"',
-                                        f'"{str(model_acquisition).lower()}" = "true"')
+    guest_script = replace_guest_mode_flag(guest_script, 'MODEL_ACQUISITION',
+                                           model_acquisition)
     guest_script = guest_script.replace('MODEL_ACQUISITION_CONFIG', str(selected_model_config_path))
     guest_script = guest_script.replace('GUEST_MEMORY_MIB', str(memory_mib))
     guest_script = guest_script.replace('PAIRED_MODEL_CONFIG_PATH', str(selected_model_config_path))

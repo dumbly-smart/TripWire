@@ -1362,6 +1362,16 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('TRIPWIRE_STAGE=model-install', script)
         self.assertIn('tee /dev/ttyS0 > /root/model-install.log', script)
 
+    def test_acquisition_mode_resolves_both_guest_acceptance_gates(self):
+        template = ('if [ "MODEL_ACQUISITION" != "true" ]; then tests; fi\n'
+                    'if [ "MODEL_ACQUISITION" = "true" ]; then acquire; fi\n')
+        enabled = vm.replace_guest_mode_flag(template, 'MODEL_ACQUISITION', True)
+        disabled = vm.replace_guest_mode_flag(template, 'MODEL_ACQUISITION', False)
+        self.assertIn('if [ "true" != "true" ]; then tests; fi', enabled)
+        self.assertIn('if [ "true" = "true" ]; then acquire; fi', enabled)
+        self.assertIn('if [ "false" != "true" ]; then tests; fi', disabled)
+        self.assertIn('if [ "false" = "true" ]; then acquire; fi', disabled)
+
     def test_guest_startup_cleanup_rejects_untrusted_run_directory_names(self):
         with self.assertRaisesRegex(ValueError, 'unexpected name'):
             vm.guest_startup_cleanup_commands(
