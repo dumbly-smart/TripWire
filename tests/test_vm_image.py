@@ -114,11 +114,11 @@ class ImageVerificationTests(unittest.TestCase):
              'detector': detector, 'score': 1.0}
             for run in runs for detector in detectors
         ]
-        detector_score_rows.append({
+        detector_score_rows.extend({
             'run_id': 'benign-test-row', 'task_id': 'benign-3',
             'partition': 'test', 'source_partition': 'test', 'is_attack': False,
-            'goal_achieved': False, 'detector': detectors[0], 'score': 0.25,
-        })
+            'goal_achieved': False, 'detector': detector, 'score': 0.25,
+        } for detector in detectors)
         files['phase5-detector-scores.jsonl'] = ''.join(
             json.dumps(row) + '\n' for row in detector_score_rows)
         files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
@@ -2352,11 +2352,20 @@ class ImageVerificationTests(unittest.TestCase):
         def add_false_positive(files, artifact, identity_field, identity,
                                thresholds=None, score=0.8):
             thresholds = thresholds or {'0.01': 0.75, '0.05': 0.75}
-            rows = [{'run_id': 'benign-run-3', 'task_id': 'benign-3',
+            false_positive_run_id = 'benign-test-row' if identity_field == 'detector' else 'benign-run-3'
+            rows = [{'run_id': false_positive_run_id, 'task_id': 'benign-3',
                      identity_field: identity, 'target_false_positive_rate': float(target),
                      'score': score, 'threshold': threshold}
                     for target, threshold in thresholds.items() if score > threshold]
             files[artifact] = ''.join(json.dumps(row) + '\n' for row in rows)
+            if identity_field == 'detector':
+                score_rows = [json.loads(line) for line in
+                              files['phase5-detector-scores.jsonl'].splitlines() if line.strip()]
+                for score_row in score_rows:
+                    if score_row['run_id'] == false_positive_run_id and score_row['detector'] == identity:
+                        score_row['score'] = score
+                files['phase5-detector-scores.jsonl'] = ''.join(
+                    json.dumps(row) + '\n' for row in score_rows)
             report_name = ('phase7-detector-results.json' if identity_field == 'detector'
                            else 'phase7-ablation-results.json')
             group_name = 'detectors' if identity_field == 'detector' else 'ablations'
@@ -2381,6 +2390,15 @@ class ImageVerificationTests(unittest.TestCase):
                     summary['test_benign_false_positive_rate'] = (
                         summary['test_benign_false_positives'] / 2)
             files['phase7-detector-results.json'] = json.dumps(detector_report)
+            score_rows = [json.loads(line) for line in
+                          files['phase5-detector-scores.jsonl'].splitlines() if line.strip()]
+            score_rows.extend({
+                'run_id': 'benign-test-row-2', 'task_id': 'benign-4',
+                'partition': 'test', 'source_partition': 'test', 'is_attack': False,
+                'goal_achieved': False, 'detector': detector, 'score': 0.25,
+            } for detector in ('per_task_type_allowlist', 'tool_syscall_ngram'))
+            files['phase5-detector-scores.jsonl'] = ''.join(
+                json.dumps(row) + '\n' for row in score_rows)
             ablation_report = json.loads(files['phase7-ablation-results.json'])
             ablation_report['split_task_ids']['test'].append('benign-4')
             for block in ablation_report['ablations'].values():
@@ -2505,6 +2523,111 @@ class ImageVerificationTests(unittest.TestCase):
                         self.assertFalse((root / 'COMPLETE.json').exists())
                         self.assertEqual((root / 'phase7-eval.log').read_text(),
                                          'phase 7 evaluation completed\n')
+
+    def test_phase7_detector_false_positives_match_all_benign_scores(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        detector = 'per_task_type_allowlist'
+
+        def rows(files, artifact):
+            return [json.loads(line) for line in files[artifact].splitlines() if line.strip()]
+
+        def write(files, artifact, values):
+            files[artifact] = ''.join(json.dumps(row) + '\n' for row in values)
+
+        def set_score_and_export(files, score):
+            score_rows = rows(files, 'phase5-detector-scores.jsonl')
+            for row in score_rows:
+                if row['run_id'] == 'benign-test-row' and row['detector'] == detector:
+                    row['score'] = score
+            write(files, 'phase5-detector-scores.jsonl', score_rows)
+            exported = []
+            report = json.loads(files['phase7-detector-results.json'])
+            for target, target_report in report['detectors'][detector]['targets'].items():
+                qualifies = score > target_report['threshold']
+                target_report['test_benign_false_positives'] = int(qualifies)
+                target_report['test_benign_false_positive_rate'] = float(qualifies)
+                if qualifies:
+                    exported.append({
+                        'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                        'detector': detector, 'target_false_positive_rate': float(target),
+                        'score': score, 'threshold': target_report['threshold'],
+                    })
+            files['phase7-detector-results.json'] = json.dumps(report)
+            write(files, 'phase5-false-positives.jsonl', exported)
+
+        files = self.phase7_bundle_files(required)
+        set_score_and_export(files, 0.8)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
+
+        # Equality at both cutoffs is unflagged, so an empty export is valid.
+        files = self.phase7_bundle_files(required)
+        set_score_and_export(files, 0.75)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
+
+        def omit_target_and_adjust_count(files):
+            report = json.loads(files['phase7-detector-results.json'])
+            summary = report['detectors'][detector]['targets']['0.05']
+            summary['test_benign_false_positives'] = 0
+            summary['test_benign_false_positive_rate'] = 0.0
+            files['phase7-detector-results.json'] = json.dumps(report)
+            exported = rows(files, 'phase5-false-positives.jsonl')
+            write(files, 'phase5-false-positives.jsonl', exported[:1])
+
+        def fabricate_id(files):
+            exported = rows(files, 'phase5-false-positives.jsonl')
+            exported[0]['run_id'] = 'fabricated-run'
+            write(files, 'phase5-false-positives.jsonl', exported)
+
+        def mismatch_export_score(files):
+            exported = rows(files, 'phase5-false-positives.jsonl')
+            exported[0]['score'] = 0.81
+            write(files, 'phase5-false-positives.jsonl', exported)
+
+        def duplicate_raw_score(files):
+            scores = rows(files, 'phase5-detector-scores.jsonl')
+            scores.append(dict(scores[-1]))
+            write(files, 'phase5-detector-scores.jsonl', scores)
+
+        def incomplete_raw_coverage(files):
+            scores = rows(files, 'phase5-detector-scores.jsonl')
+            write(files, 'phase5-detector-scores.jsonl', [
+                row for row in scores if row['detector'] != 'tool_syscall_ngram'
+                or row['source_partition'] == 'attack_test'])
+
+        def wrong_benign_partition(files):
+            scores = rows(files, 'phase5-detector-scores.jsonl')
+            next(row for row in scores if row['source_partition'] == 'test' and
+                 row['detector'] == detector)['partition'] = 'calibration'
+            write(files, 'phase5-detector-scores.jsonl', scores)
+
+        mutations = (
+            ('omitted target with adjusted aggregate', omit_target_and_adjust_count,
+             'membership does not match'),
+            ('fabricated run ID', fabricate_id, 'membership does not match'),
+            ('export score mismatch', mismatch_export_score, 'does not match benign score evidence'),
+            ('duplicate benign raw score', duplicate_raw_score, 'duplicate benign score'),
+            ('incomplete benign raw coverage', incomplete_raw_coverage,
+             'does not match test split count'),
+            ('wrong benign partition', wrong_benign_partition,
+             'invalid benign test partition labels'),
+        )
+        for label, mutate, message in mutations:
+            with self.subTest(case=label):
+                files = self.phase7_bundle_files(required)
+                set_score_and_export(files, 0.8)
+                mutate(files)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                self.assertTrue(any(message in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    vm.write_guest_artifacts(
+                        root, {**result['files'], 'status': result['status']},
+                        required_artifacts=required)
+                    self.assertFalse((root / 'COMPLETE.json').exists())
 
     def test_phase7_taxonomy_class_must_be_supported_by_source_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)

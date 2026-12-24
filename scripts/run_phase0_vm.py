@@ -1443,9 +1443,75 @@ def validate_phase7_evaluation_bundle(files):
     test_task_ids = (set(detector_task_ids['test']) if isinstance(detector_task_ids, dict) and
                      isinstance(detector_task_ids.get('test'), list) and
                      all(isinstance(item, str) for item in detector_task_ids['test']) else None)
+
+    benign_score_by_key = {}
+    benign_run_task_maps = {}
+    for index, row in enumerate(detector_scores, 1):
+        if row.get('source_partition') == 'attack_test' or row.get('is_attack') is True:
+            continue
+        if row.get('partition') != 'test' and row.get('source_partition') != 'test':
+            continue
+        run_id, task_id, detector = row.get('run_id'), row.get('task_id'), row.get('detector')
+        if (row.get('partition') != 'test' or row.get('source_partition') != 'test' or
+                row.get('is_attack') is not False):
+            errors.append(f'phase5-detector-scores.jsonl row {index} has invalid benign test partition labels')
+        if not isinstance(run_id, str) or not run_id:
+            errors.append(f'phase5-detector-scores.jsonl row {index} has invalid benign run_id')
+            continue
+        if not isinstance(task_id, str) or not task_id or (
+                test_task_ids is not None and task_id not in test_task_ids):
+            errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in the detector test split')
+        if not isinstance(detector, str) or detector not in detector_names:
+            errors.append(f'phase5-detector-scores.jsonl row {index} has unknown benign detector')
+            continue
+        score = row.get('score')
+        if not finite_number(score):
+            errors.append(f'phase5-detector-scores.jsonl row {index} has invalid benign score')
+            continue
+        key = (run_id, detector)
+        if key in benign_score_by_key:
+            errors.append(f'phase5-detector-scores.jsonl has duplicate benign score for {run_id}/{detector}')
+            continue
+        benign_score_by_key[key] = row
+        benign_run_task_maps.setdefault(detector, {})[run_id] = task_id
+    expected_benign_count = (detector_split_run_counts.get('test')
+                             if isinstance(detector_split_run_counts, dict) else None)
+    common_task_map = None
+    for detector in detector_names:
+        current_map = benign_run_task_maps.get(detector, {})
+        if type(expected_benign_count) is not int or len(current_map) != expected_benign_count:
+            errors.append(f'phase5-detector-scores.jsonl benign coverage for {detector} does not match test split count')
+        if common_task_map is not None and current_map != common_task_map:
+            errors.append('phase5-detector-scores.jsonl benign run/task maps differ across detectors')
+        common_task_map = current_map
+
     detector_fp_counts = check_false_positives(
         'phase5-false-positives.jsonl', detector_false_positives, 'detector',
         detector_names, test_task_ids)
+    expected_false_positives = {}
+    for (run_id, detector), row in benign_score_by_key.items():
+        score = row['score']
+        target_summaries = detectors.get(detector, {}).get('targets', {}) if isinstance(detectors, dict) else {}
+        for target_key in target_keys:
+            target_summary = target_summaries.get(target_key) if isinstance(target_summaries, dict) else None
+            threshold = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+            if finite_number(threshold) and score > threshold:
+                expected_false_positives[(run_id, detector, target_key)] = {
+                    'task_id': row.get('task_id'), 'score': score, 'threshold': threshold,
+                }
+    observed_false_positives = {}
+    for index, row in enumerate(detector_false_positives, 1):
+        key = (row.get('run_id'), row.get('detector'), str(row.get('target_false_positive_rate')))
+        observed_false_positives[key] = row
+    if set(observed_false_positives) != set(expected_false_positives):
+        errors.append('phase5-false-positives.jsonl membership does not match benign scores and calibrated cutoffs')
+    for key in set(observed_false_positives) & set(expected_false_positives):
+        observed_row, expected_row = observed_false_positives[key], expected_false_positives[key]
+        if (observed_row.get('task_id') != expected_row['task_id'] or
+                observed_row.get('score') != expected_row['score'] or
+                observed_row.get('threshold') != expected_row['threshold']):
+            errors.append(
+                f'phase5-false-positives.jsonl row for {key[0]}/{key[1]}/{key[2]} does not match benign score evidence')
     ablation_fp_counts = check_false_positives(
         'phase7-ablation-false-positives.jsonl', ablation_false_positives, 'ablation',
         ablation_names, test_task_ids)
