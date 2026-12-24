@@ -149,6 +149,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase6-false-positives.jsonl', 'phase6-attack-verdicts.jsonl'})
     if phase7:
         required.update({'phase7-eval.log', 'phase7-detector-results.json',
+                         'phase5-detector-scores.jsonl',
                          'phase5-attack-verdicts.jsonl',
                          'phase7-ablation-results.json',
                          'phase7-ablation-false-positives.jsonl',
@@ -1083,6 +1084,7 @@ def validate_phase7_evaluation_bundle(files):
     phase5_manifest = json_object('phase5-manifest.json')
     phase5_summary = json_object('phase5-summary.json')
     runs = jsonl_objects('phase5-runs.jsonl')
+    detector_scores = jsonl_objects('phase5-detector-scores.jsonl')
     detector_verdicts = jsonl_objects('phase5-attack-verdicts.jsonl')
     ablation_verdicts = jsonl_objects('phase7-ablation-attack-verdicts.jsonl')
     # Empty false-positive exports are valid; if rows exist, each must still be an object.
@@ -1129,6 +1131,41 @@ def validate_phase7_evaluation_bundle(files):
         run_by_id[run_id] = row
 
     detector_names = {'per_task_type_allowlist', 'tool_syscall_ngram'}
+    attack_score_by_key = {}
+    for index, row in enumerate(detector_scores, 1):
+        run_id = row.get('run_id')
+        claims_attack = row.get('source_partition') == 'attack_test' or row.get('is_attack') is True
+        if not isinstance(run_id, str) or not run_id:
+            if claims_attack:
+                errors.append(f'phase5-detector-scores.jsonl row {index} has invalid attack run_id')
+            continue
+        if run_id not in run_by_id:
+            if claims_attack:
+                errors.append(f'phase5-detector-scores.jsonl row {index} has unknown attack run_id')
+            continue
+        detector = row.get('detector')
+        if not isinstance(detector, str) or detector not in detector_names:
+            errors.append(f'phase5-detector-scores.jsonl row {index} has unknown attack detector')
+            continue
+        key = (run_id, detector)
+        if key in attack_score_by_key:
+            errors.append(f'phase5-detector-scores.jsonl has duplicate attack score for {run_id}/{detector}')
+            continue
+        attack_score_by_key[key] = row
+        run = run_by_id[run_id]
+        if (row.get('source_partition') != 'attack_test' or row.get('partition') != 'test' or
+                row.get('is_attack') is not True):
+            errors.append(f'phase5-detector-scores.jsonl row {index} has invalid attack partition labels')
+        if (row.get('task_id') != run.get('task_id') or
+                row.get('goal_achieved') != run.get('goal_achieved') or
+                type(row.get('goal_achieved')) is not bool):
+            errors.append(f'phase5-detector-scores.jsonl row {index} does not match source task/goal')
+        if not finite_number(row.get('score')):
+            errors.append(f'phase5-detector-scores.jsonl row {index} has invalid score')
+    for run_id in run_by_id:
+        for detector in detector_names:
+            if (run_id, detector) not in attack_score_by_key:
+                errors.append(f'phase5-detector-scores.jsonl is missing attack score for {run_id}/{detector}')
     supported_ablation_names = {'files', 'network', 'process', 'sequence', 'combined'}
     target_keys = set()
     detector_task_ids = None
@@ -1286,6 +1323,12 @@ def validate_phase7_evaluation_bundle(files):
                 if not valid_score:
                     errors.append(f'{name} row {index} has invalid score')
                 else:
+                    if identity_field == 'detector':
+                        source_row = attack_score_by_key.get((run_id, identity))
+                        if (source_row is not None and finite_number(source_row.get('score')) and
+                                score != source_row.get('score')):
+                            errors.append(
+                                f'{name} row {index} score does not match phase5-detector-scores.jsonl')
                     score_key = (run_id, identity)
                     if (score_key in scores_by_run_identity and
                             score != scores_by_run_identity[score_key]):

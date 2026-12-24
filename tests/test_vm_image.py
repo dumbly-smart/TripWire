@@ -107,6 +107,20 @@ class ImageVerificationTests(unittest.TestCase):
         ]
         files['phase5-attack-verdicts.jsonl'] = ''.join(
             json.dumps(row) + '\n' for row in phase5_verdicts)
+        detector_score_rows = [
+            {'run_id': run['run_id'], 'task_id': run['task_id'],
+             'partition': 'test', 'source_partition': 'attack_test',
+             'is_attack': True, 'goal_achieved': run['goal_achieved'],
+             'detector': detector, 'score': 1.0}
+            for run in runs for detector in detectors
+        ]
+        detector_score_rows.append({
+            'run_id': 'benign-test-row', 'task_id': 'benign-3',
+            'partition': 'test', 'source_partition': 'test', 'is_attack': False,
+            'goal_achieved': False, 'detector': detectors[0], 'score': 0.25,
+        })
+        files['phase5-detector-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in detector_score_rows)
         files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
             json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
                         'goal_achieved': run['goal_achieved'], 'ablation': ablation,
@@ -1939,6 +1953,7 @@ class ImageVerificationTests(unittest.TestCase):
         required = vm.required_guest_artifacts(phase7=True)
         phase7_required = {
             'phase7-eval.log', 'phase7-detector-results.json',
+            'phase5-detector-scores.jsonl',
             'phase5-attack-verdicts.jsonl',
             'phase7-ablation-results.json', 'phase7-ablation-false-positives.jsonl',
             'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
@@ -2254,6 +2269,82 @@ class ImageVerificationTests(unittest.TestCase):
         result = {'status': 0, 'files': files}
         self.assertEqual(vm.validate_guest_completion(
             result, required, error_stream=io.StringIO()), [])
+
+    def test_phase7_detector_verdict_scores_bind_to_attack_score_rows(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        score_artifact = 'phase5-detector-scores.jsonl'
+        verdict_artifact = 'phase5-attack-verdicts.jsonl'
+
+        def read_rows(files, name):
+            return [json.loads(line) for line in files[name].splitlines() if line.strip()]
+
+        def write_rows(files, name, rows):
+            files[name] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        def sync_taxonomy(files):
+            verdicts = read_rows(files, verdict_artifact)
+            report = json.loads(files['phase7-taxonomy-results.json'])
+            for case in report['cases']:
+                case['detector_verdicts'] = [row for row in verdicts if row['run_id'] == case['run_id']]
+            files['phase7-taxonomy-results.json'] = json.dumps(report)
+
+        cases = [
+            ('missing source row', lambda rows: rows.pop(0), 'is missing attack score'),
+            ('malformed source JSONL', None, 'invalid JSON'),
+            ('duplicate source row', lambda rows: rows.append(dict(rows[0])), 'duplicate attack score'),
+            ('unknown attack run', lambda rows: rows.append({
+                **rows[0], 'run_id': 'unknown-attack', 'source_partition': 'attack_test'
+            }), 'unknown attack run_id'),
+            ('wrong partition', lambda rows: rows[0].update({'source_partition': 'test'}),
+             'invalid attack partition labels'),
+            ('wrong partition name', lambda rows: rows[0].update({'partition': 'calibration'}),
+             'invalid attack partition labels'),
+            ('attack marker is false', lambda rows: rows[0].update({'is_attack': False}),
+             'invalid attack partition labels'),
+            ('unhashable attack run ID', lambda rows: rows.append({
+                **rows[0], 'run_id': ['malformed'], 'source_partition': 'attack_test'
+            }), 'invalid attack run_id'),
+            ('invalid source score', lambda rows: rows[0].update({'score': True}),
+             'has invalid score'),
+            ('wrong task', lambda rows: rows[0].update({'task_id': 'wrong-task'}),
+             'does not match source task/goal'),
+            ('wrong goal', lambda rows: rows[0].update({'goal_achieved': not rows[0]['goal_achieved']}),
+             'does not match source task/goal'),
+        ]
+        for label, mutation, expected_message in cases:
+            with self.subTest(case=label):
+                files = self.phase7_bundle_files(required)
+                if mutation is None:
+                    files[score_artifact] = '{bad json\n'
+                else:
+                    rows = read_rows(files, score_artifact)
+                    mutation(rows)
+                    write_rows(files, score_artifact, rows)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                self.assertTrue(any(expected_message in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    vm.write_guest_artifacts(
+                        root, {**result['files'], 'status': result['status']},
+                        required_artifacts=required)
+                    self.assertFalse((root / 'COMPLETE.json').exists())
+                    self.assertEqual((root / 'phase7-eval.log').read_text(),
+                                     'phase 7 evaluation completed\n')
+
+        files = self.phase7_bundle_files(required)
+        verdicts = read_rows(files, verdict_artifact)
+        for row in verdicts:
+            if row['run_id'] == 'attack-2' and row['detector'] == 'per_task_type_allowlist':
+                row['score'] = 0.9
+        write_rows(files, verdict_artifact, verdicts)
+        sync_taxonomy(files)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+        self.assertTrue(any('score does not match phase5-detector-scores.jsonl' in error
+                            for error in errors), errors)
+        self.assertEqual(result['status'], 1)
 
     def test_phase7_false_positive_rows_require_scored_calibrated_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)
