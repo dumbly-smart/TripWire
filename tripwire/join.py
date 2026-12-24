@@ -75,6 +75,27 @@ def join_events(
     for history in parents_by_child.values():
         history.sort(key=lambda edge: edge[1])
 
+    def is_direct_child_fork(event: dict[str, Any], tool_pid: int,
+                             cgroup_id: int) -> bool:
+        """Accept a fork record as the birth of this tool root only once."""
+        child_pid = event.get("child_pid")
+        if (isinstance(child_pid, bool) or not isinstance(child_pid, int)
+                or child_pid <= 0 or child_pid != tool_pid
+                or event.get("type") != "process_fork"):
+            return False
+        history = parents_by_child.get(child_pid, ())
+        eligible = [edge for edge in history if edge[1] <= event["monotonic_ns"]]
+        if not eligible:
+            return False
+        latest_ns = eligible[-1][1]
+        latest = [edge for edge in eligible if edge[1] == latest_ns]
+        # Conflicting parents or cgroups at the latest birth make this PID's
+        # lifetime ambiguous; do not use the event as a direct-root shortcut.
+        return (latest_ns == event["monotonic_ns"]
+                and len({parent for parent, _, _ in latest}) == 1
+                and all(edge[2] == cgroup_id for edge in latest)
+                and event["cgroup_id"] == cgroup_id)
+
     def ancestry_distance(pid: int, root_pid: int, at_ns: int, cgroup_id: int) -> int | None:
         current = pid
         cutoff = at_ns
@@ -122,22 +143,26 @@ def join_events(
                     or call_record["start_monotonic_ns"] > event_time
                     or event_time > call_record["end_monotonic_ns"] + grace_ns):
                 continue
-            distance = ancestry_distance(event_pid, call_record["tool_pid"],
-                                         event_time, event_cgroup)
+            direct_child = is_direct_child_fork(
+                event, call_record["tool_pid"], event_cgroup)
+            distance = (0 if direct_child else ancestry_distance(
+                event_pid, call_record["tool_pid"], event_time, event_cgroup))
             if distance is not None:
                 active = (call_record["start_monotonic_ns"] <= event_time
                           <= call_record["end_monotonic_ns"])
-                matches.append((active, distance, call_record))
+                matches.append((active, direct_child, distance, call_record))
         if len(matches) == 1:
-            matches[0][2]["events"].append(event)
+            matches[0][3]["events"].append(event)
         elif len(matches) > 1:
             # A live call owns events in its own interval ahead of another
             # call's post-end grace window. Grace only extends attribution
             # when no active call matches.
             active_matches = [match for match in matches if match[0]]
             eligible = active_matches or matches
-            closest_distance = min(distance for _, distance, _ in eligible)
-            closest = [record for _, distance, record in eligible
+            best_direct = max(direct for _, direct, _, _ in eligible)
+            eligible = [match for match in eligible if match[1] == best_direct]
+            closest_distance = min(distance for _, _, distance, _ in eligible)
+            closest = [record for _, _, distance, record in eligible
                        if distance == closest_distance]
             if len(closest) == 1:
                 closest[0]["events"].append(event)

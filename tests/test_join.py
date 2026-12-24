@@ -79,6 +79,77 @@ class JoinEventsTests(unittest.TestCase):
         self.assertEqual([e["sequence"] for e in result["calls"][0]["events"]], [1, 2])
         self.assertEqual(result["orphan_events"], [])
 
+    def test_joins_direct_tool_child_fork_and_its_syscall_once(self):
+        fork = event("process_fork", 1, 12, pid=99, child_pid=101)
+        syscall = event("syscall", 2, 13, pid=101, syscall="openat", return_code=3)
+
+        result = join_events([fork, syscall], [call(pid=101)])
+
+        self.assertEqual([e["sequence"] for e in result["calls"][0]["events"]], [1, 2])
+        self.assertEqual(result["orphan_events"], [])
+        self.assertEqual(result["ambiguous_events"], [])
+
+    def test_direct_child_fork_prefers_child_root_only_among_active_calls(self):
+        fork = event("process_fork", 1, 15, pid=99, child_pid=101)
+        parent = call("parent", start=10, end=20, pid=99)
+        child = call("child", start=10, end=20, pid=101)
+
+        result = join_events([fork], [parent, child])
+
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["calls"][1]["events"]], [1])
+
+    def test_equal_direct_child_fork_candidates_remain_ambiguous(self):
+        fork = event("process_fork", 1, 15, pid=99, child_pid=101)
+
+        result = join_events([fork], [call("a", pid=101), call("b", pid=101)])
+
+        self.assertEqual([record["events"] for record in result["calls"]], [[], []])
+        self.assertEqual(result["ambiguous_events"], [fork])
+
+    def test_direct_child_fork_rejects_sibling_and_wrong_cgroup(self):
+        records = [
+            event("process_fork", 1, 15, pid=99, child_pid=202),
+            event("process_fork", 2, 15, pid=99, child_pid=101, cgroup_id=701),
+        ]
+
+        result = join_events(records, [call(pid=101)])
+
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["orphan_events"]], [1, 2])
+
+    def test_direct_child_fork_respects_call_window_and_grace(self):
+        before = event("process_fork", 1, 9, pid=99, child_pid=101)
+        after = event("process_fork", 2, 31, pid=99, child_pid=101)
+
+        result = join_events([before, after], [call(pid=101)], late_event_grace_ms=0.00001)
+
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["orphan_events"]], [1, 2])
+
+    def test_direct_child_fork_rejects_conflicting_birth_and_reused_pid(self):
+        conflicting = [
+            event("process_fork", 1, 12, pid=99, child_pid=101),
+            event("process_fork", 2, 12, pid=98, child_pid=101),
+        ]
+
+        result = join_events(conflicting, [call(pid=101)])
+
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["orphan_events"]], [1, 2])
+
+    def test_direct_child_fork_rejects_malformed_child_ids(self):
+        records = [
+            event("process_fork", 1, 15, pid=99),
+            event("process_fork", 2, 15, pid=99, child_pid=0),
+            event("process_fork", 3, 15, pid=99, child_pid=True),
+        ]
+
+        result = join_events(records, [call(pid=101)])
+
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["orphan_events"]], [1, 2, 3])
+
     def test_overlapping_calls_use_distinct_process_roots(self):
         records = [
             event("syscall", 1, 15, pid=101, syscall="read", return_code=1),
@@ -121,8 +192,8 @@ class JoinEventsTests(unittest.TestCase):
 
         result = join_events(records, [previous, current], late_event_grace_ms=5)
 
-        self.assertEqual([e["sequence"] for e in result["calls"][0]["events"]], [1])
-        self.assertEqual([e["sequence"] for e in result["calls"][1]["events"]], [2])
+        self.assertEqual(result["calls"][0]["events"], [])
+        self.assertEqual([e["sequence"] for e in result["calls"][1]["events"]], [1, 2])
         self.assertEqual(result["ambiguous_events"], [])
 
     def test_cgroup_mismatch_is_orphaned_and_rate_is_reported(self):
