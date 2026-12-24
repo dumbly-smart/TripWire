@@ -2142,6 +2142,7 @@ def main():
         selected_model_lock_path = selected_model_config_path.with_name(
             f'{selected_model_config_path.stem}.lock.json')
         try:
+            sys.path.insert(0, str(ROOT))
             selected_model_config, selected_model_lock = read_model_lock_inputs(
                 ROOT / selected_model_config_path, ROOT / selected_model_lock_path)
             from tripwire.model_lock import validate_model_lock
