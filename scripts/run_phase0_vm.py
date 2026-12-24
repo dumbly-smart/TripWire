@@ -2373,24 +2373,61 @@ fi
 if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=model-acquisition-only' > /dev/ttyS0
     root_resize_status=0
-    root_device=$(findmnt -n -o SOURCE / 2>> /root/model-acquisition-preflight.log)
-    root_parent=$(lsblk -no PKNAME "$root_device" 2>> /root/model-acquisition-preflight.log)
-    root_partition=$(lsblk -no PARTN "$root_device" 2>> /root/model-acquisition-preflight.log)
-    if [ -z "$root_device" ] || [ -z "$root_parent" ] || [ -z "$root_partition" ]; then
-        printf 'could not identify root device and partition for safe growth\n' >> /root/model-acquisition-preflight.log
+    root_source=$(findmnt -nro SOURCE / 2>> /root/model-acquisition-preflight.log)
+    root_device=$(readlink -f "$root_source" 2>> /root/model-acquisition-preflight.log)
+    root_capacity_before=$(df -B1 --output=size / 2>> /root/model-acquisition-preflight.log | tail -n 1 | tr -d '[:space:]')
+    root_free_before=$(df -B1 --output=avail / 2>> /root/model-acquisition-preflight.log | tail -n 1 | tr -d '[:space:]')
+    printf 'root before: source=%s device=%s capacity_bytes=%s free_bytes=%s\n' \
+        "$root_source" "$root_device" "$root_capacity_before" "$root_free_before" >> /root/model-acquisition-preflight.log
+    if [[ ! "$root_free_before" =~ ^[0-9]+$ ]]; then
+        printf 'could not read numeric root free-space value before growth\n' >> /root/model-acquisition-preflight.log
         root_resize_status=1
-    elif ! command -v growpart >/dev/null 2>&1; then
-        printf 'required root growth tool is missing: growpart\n' >> /root/model-acquisition-preflight.log
-        root_resize_status=1
-    elif ! command -v resize2fs >/dev/null 2>&1; then
-        printf 'required root filesystem growth tool is missing: resize2fs\n' >> /root/model-acquisition-preflight.log
-        root_resize_status=1
+    elif [ "$root_free_before" -ge 8589934592 ]; then
+        printf 'root already meets 8 GiB free-space requirement; skipped partition growth\n' >> /root/model-acquisition-preflight.log
+        printf 'root after: device=%s capacity_bytes=%s free_bytes=%s resize_status=0\n' \
+            "$root_device" "$root_capacity_before" "$root_free_before" >> /root/model-acquisition-preflight.log
     else
-        growpart "/dev/$root_parent" "$root_partition" >> /root/model-acquisition-preflight.log 2>&1
-        root_resize_status=$?
-        if [ "$root_resize_status" -eq 0 ]; then
-            resize2fs "$root_device" >> /root/model-acquisition-preflight.log 2>&1
-            root_resize_status=$?
+        root_type=$(lsblk -ndo TYPE "$root_device" 2>> /root/model-acquisition-preflight.log)
+        root_parent_name=$(lsblk -ndo PKNAME "$root_device" 2>> /root/model-acquisition-preflight.log)
+        root_partition_path=${root_device##*/}
+        partition_file="/sys/class/block/$root_partition_path/partition"
+        root_partition_number=$(cat "$partition_file" 2>> /root/model-acquisition-preflight.log)
+        if [ "$root_type" != part ] || [ -z "$root_parent_name" ] ||
+                [[ "$root_parent_name" == *$'\n'* ]] ||
+                [[ ! "$root_partition_number" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'root device layout is unsupported for safe growth: source=%s resolved=%s type=%s parent=%s partition=%s\n' \
+                "$root_source" "$root_device" "$root_type" "$root_parent_name" "$root_partition_number" >> /root/model-acquisition-preflight.log
+            root_resize_status=1
+        else
+            parent_device=$(readlink -f "/dev/$root_parent_name" 2>> /root/model-acquisition-preflight.log)
+            parent_type=$(lsblk -ndo TYPE "$parent_device" 2>> /root/model-acquisition-preflight.log)
+            if [ -z "$parent_device" ] || [ "$parent_type" != disk ]; then
+                printf 'root parent is not one supported disk: parent=%s resolved=%s type=%s\n' \
+                    "$root_parent_name" "$parent_device" "$parent_type" >> /root/model-acquisition-preflight.log
+                root_resize_status=1
+            elif ! command -v growpart >/dev/null 2>&1; then
+                printf 'required root growth tool is missing: growpart\n' >> /root/model-acquisition-preflight.log
+                root_resize_status=1
+            elif ! command -v resize2fs >/dev/null 2>&1; then
+                printf 'required root filesystem growth tool is missing: resize2fs\n' >> /root/model-acquisition-preflight.log
+                root_resize_status=1
+            else
+                printf 'root before growth: source=%s device=%s parent=%s partition=%s free_bytes=%s\n' \
+                    "$root_source" "$root_device" "$parent_device" "$root_partition_number" "$root_free_before" >> /root/model-acquisition-preflight.log
+                growpart "$parent_device" "$root_partition_number" >> /root/model-acquisition-preflight.log 2>&1
+                growpart_status=$?
+                if [ "$growpart_status" -eq 0 ] ||
+                        { [ "$growpart_status" -eq 1 ] && grep -q '^NOCHANGE:' /root/model-acquisition-preflight.log; }; then
+                    resize2fs "$root_device" >> /root/model-acquisition-preflight.log 2>&1
+                    root_resize_status=$?
+                else
+                    printf 'growpart failed with status %s\n' "$growpart_status" >> /root/model-acquisition-preflight.log
+                    root_resize_status=$growpart_status
+                fi
+                root_free_after=$(df -B1 --output=avail / 2>> /root/model-acquisition-preflight.log | tail -n 1 | tr -d '[:space:]')
+                printf 'root after growth: device=%s free_bytes=%s resize_status=%s\n' \
+                    "$root_device" "$root_free_after" "$root_resize_status" >> /root/model-acquisition-preflight.log
+            fi
         fi
     fi
     python3 - "MODEL_ACQUISITION_CONFIG" GUEST_MEMORY_MIB "$root_device" "$root_resize_status" <<'PY' > /root/model-acquisition-preflight.json

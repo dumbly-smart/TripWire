@@ -1428,6 +1428,25 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('root_capacity_bytes\': shutil.disk_usage(\'/\').total', template)
         self.assertIn('root_resize_status\': int(sys.argv[4])', template)
 
+    def test_root_growth_skips_sufficient_space_and_validates_partition_metadata(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
+
+        self.assertIn('root_free_before" -ge 8589934592', template)
+        sufficient_branch = template.split('elif [ "$root_free_before" -ge 8589934592 ]; then', 1)[1]
+        self.assertNotIn('growpart ', sufficient_branch.split('\n    else\n', 1)[0])
+        self.assertIn('root_source=$(findmnt -nro SOURCE /', template)
+        self.assertIn('root_device=$(readlink -f "$root_source"', template)
+        self.assertIn('root_type=$(lsblk -ndo TYPE "$root_device"', template)
+        self.assertIn('root_parent_name=$(lsblk -ndo PKNAME "$root_device"', template)
+        self.assertIn('root_partition_number=$(cat "$partition_file" 2>> /root/model-acquisition-preflight.log)',
+                      template)
+        self.assertIn('[[ ! "$root_partition_number" =~ ^[1-9][0-9]*$ ]]', template)
+        self.assertIn('growpart "$parent_device" "$root_partition_number"', template)
+        self.assertIn('[ "$growpart_status" -eq 1 ] && grep -q \'^NOCHANGE:\'', template)
+        self.assertIn('root_resize_status=$growpart_status', template)
+
     def test_model_acquisition_low_disk_guard_precedes_pinned_model_pull(self):
         source = (Path(__file__).resolve().parents[1] /
                   'scripts/run_phase0_vm.py').read_text()
