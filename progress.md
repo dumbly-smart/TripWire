@@ -88,6 +88,21 @@ success remains 18/102 on the tiny model, injection goals remain 0/7, and all
 seven operational taxonomy labels remain pending. See the
 [reports](reports.md) and [taxonomy](docs/taxonomy.md) for interpretation.
 
+### Offline reanalysis of the accepted controls trace — 2026-12-24
+
+The accepted control trace was replayed offline through the baseline joiner
+from `095329c3db7250244ae5054b24e0fff08d2a45f5` and patched joiner `f0749d0`,
+using the configured 250 ms grace window. Across 801 non-stats events, counts
+changed from 397 assigned / 384 orphaned / 20 ambiguous to 398 / 384 / 19.
+All four disposition changes were `process_fork` events: three reattributed
+to child-root calls, one ambiguous-to-assigned. No non-fork event changed,
+there were no duplicate assignments or accounting drift, and orphan count did
+not fall. This is offline reanalysis of the accepted guest output, not new
+guest execution and not a broad orphan-rate improvement. The accepted marker
+and controls manifest still show status 0, success, and zero drops. Inputs,
+source hashes, and event-level dispositions are in
+`data/vm/analysis/guest-controls-direct-child-fork-replay-20261224/`.
+
 ## Phase status
 
 | Phase | Implementation | Evidence / acceptance status |

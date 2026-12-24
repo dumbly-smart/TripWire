@@ -142,6 +142,31 @@ change taxonomy labels. The model-driven injection result remains 0/7 goals
 succeeded; benign success remains 18/102 for the tiny model; all seven
 operational taxonomy labels remain pending.
 
+### Offline join replay of the accepted controls trace — 2026-12-24
+
+An offline reanalysis replayed the accepted controls run's 801 non-stats
+events with the 250 ms grace window. It did not start a guest or change the
+accepted run artifacts. The original `COMPLETE.json` is status 0, the controls
+manifest says success, and it records zero drops; the saved join report agrees
+with the baseline replay.
+
+| Replay | Assigned | Orphaned | Ambiguous |
+|---|---:|---:|---:|
+| Before fix | 397 | 384 | 20 |
+| After fix | 398 | 384 | 19 |
+
+Four event dispositions changed, all for `process_fork`: three were
+reattributed to child-root calls and one changed from ambiguous to assigned.
+There were no non-fork changes, duplicate assignments, or accounting drift.
+The orphan count did not change, so this replay does not show a broad reduction
+in orphaning. The baseline join source is commit
+`095329c3db7250244ae5054b24e0fff08d2a45f5`; the patched join is `f0749d0`.
+`eead680` is after the join fix, not the baseline. Inputs and checksums, source
+hashes, and per-event dispositions are in the offline analysis directory:
+`data/vm/analysis/guest-controls-direct-child-fork-replay-20261224/`. Calls
+SHA256: `5f34b0951d49f6cbf79f878e8fe529480af3018dce1ee76d0f84ceb799bba2cf`;
+events SHA256: `b14736df625d153ead1c5ceec3e35799e05956e606e4d3ed3c7cd2d97e735299`.
+
 ## Currently documented historical results
 
 These values come from the saved Phase 3–7 notes and guest artifacts dated
