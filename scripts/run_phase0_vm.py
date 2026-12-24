@@ -2372,6 +2372,7 @@ if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" != true ]; then
 fi
 if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=model-acquisition-only' > /dev/ttyS0
+    : > /root/model-acquisition-egress-lockdown.log
     root_resize_status=0
     root_source=$(findmnt -nro SOURCE / 2>> /root/model-acquisition-preflight.log)
     root_device=$(readlink -f "$root_source" 2>> /root/model-acquisition-preflight.log)
@@ -2470,21 +2471,28 @@ if (preflight['guest_memory_mib'] < 2048 or
 PY
     status=$?
     if [ "$status" -eq 0 ]; then
-        (
-            set -e
-            ufw --force reset
-            ufw default deny incoming
-            ufw default deny outgoing
-            ufw default deny routed
-            ufw allow in on lo
-            ufw allow out on lo
-            ufw allow out 53/udp
-            ufw allow out 53/tcp
-            ufw allow out to registry.ollama.ai port 443 proto tcp
-            ufw allow out to dd20bb891979d25aebc8bec07b2b3bbc.r2.cloudflarestorage.com port 443 proto tcp
-            ufw --force enable
-            ufw status verbose
-        ) > /root/model-acquisition-egress-lockdown.log 2>&1
+        acquisition_cleanup_done=0
+        cleanup_status=0
+        acquisition_cleanup() {
+            if [ "$acquisition_cleanup_done" -eq 1 ]; then
+                return "$cleanup_status"
+            fi
+            acquisition_cleanup_done=1
+            python3 /opt/tripwire/scripts/lockdown_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
+            cleanup_status=$?
+            if [ "$cleanup_status" -ne 0 ]; then
+                printf 'egress lockdown cleanup failed with status %s\n' "$cleanup_status" >> /root/model-acquisition-egress-lockdown.log
+                if [ "$status" -eq 0 ]; then
+                    status=$cleanup_status
+                fi
+            fi
+            return "$cleanup_status"
+        }
+        trap 'acquisition_cleanup' EXIT
+        trap 'acquisition_cleanup; exit 130' INT
+        trap 'acquisition_cleanup; exit 143' TERM
+        trap 'acquisition_cleanup; exit 129' HUP
+        python3 /opt/tripwire/scripts/configure_model_acquisition_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
         status=$?
     fi
     if [ "$status" -eq 0 ]; then
@@ -2495,13 +2503,9 @@ PY
             status=${pipeline_status[1]}
         fi
     fi
-    python3 /opt/tripwire/scripts/lockdown_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
-    cleanup_status=$?
-    if [ "$cleanup_status" -ne 0 ]; then
-        printf 'egress lockdown cleanup failed with status %s\n' "$cleanup_status" >> /root/model-acquisition-egress-lockdown.log
-        if [ "$status" -eq 0 ]; then
-            status=$cleanup_status
-        fi
+    if [ "${acquisition_cleanup_done:-0}" -eq 1 ]; then
+        acquisition_cleanup
+        trap - EXIT INT TERM HUP
     fi
     if [ "$status" -eq 0 ]; then
         python3 - "MODEL_ACQUISITION_CONFIG" <<'PY' > /root/model-acquisition-result.json

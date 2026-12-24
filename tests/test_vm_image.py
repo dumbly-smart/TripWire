@@ -4,6 +4,7 @@ import base64
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -1418,11 +1419,20 @@ class ImageVerificationTests(unittest.TestCase):
                   'scripts/run_phase0_vm.py').read_text()
         template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
 
-        self.assertIn('python3 /opt/tripwire/scripts/lockdown_egress.py', template)
-        self.assertNotIn('bash /opt/tripwire/scripts/lockdown_egress.py', template)
+        firewall_setup = 'python3 /opt/tripwire/scripts/configure_model_acquisition_egress.py'
+        firewall_cleanup = 'python3 /opt/tripwire/scripts/lockdown_egress.py'
+        self.assertIn(firewall_setup, template)
+        self.assertIn(firewall_cleanup, template)
+        self.assertLess(template.index("trap 'acquisition_cleanup' EXIT"),
+                        template.index(firewall_setup))
+        self.assertIn("trap 'acquisition_cleanup; exit 129' HUP", template)
+        self.assertIn("trap 'acquisition_cleanup; exit 130' INT", template)
+        self.assertIn("trap 'acquisition_cleanup; exit 143' TERM", template)
+        self.assertLess(template.index(firewall_setup),
+                        template.index('install_local_model.sh --record-lock'))
         self.assertIn('cleanup_status=$?', template)
         self.assertIn('egress lockdown cleanup failed with status %s\\n', template)
-        self.assertIn('if [ "$status" -eq 0 ]; then\n            status=$cleanup_status', template)
+        self.assertIn('status=$cleanup_status', template)
         self.assertIn('command -v growpart', template)
         self.assertIn('command -v resize2fs', template)
         self.assertIn('root_capacity_bytes\': shutil.disk_usage(\'/\').total', template)
@@ -1446,6 +1456,38 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('growpart "$parent_device" "$root_partition_number"', template)
         self.assertIn('[ "$growpart_status" -eq 1 ] && grep -q \'^NOCHANGE:\'', template)
         self.assertIn('root_resize_status=$growpart_status', template)
+
+    def test_acquisition_cleanup_preserves_primary_failure_and_blocks_failed_cleanup(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
+        cleanup = re.search(r"        acquisition_cleanup\(\) \{.*?\n        \}",
+                            template, re.DOTALL).group(0)
+
+        for primary_status, cleanup_status, expected_status in (
+                (0, 0, 0), (0, 7, 7), (23, 7, 23)):
+            with self.subTest(primary=primary_status, cleanup=cleanup_status), \
+                    tempfile.TemporaryDirectory() as directory:
+                log_path = Path(directory) / 'egress.log'
+                function = cleanup.replace('/root/model-acquisition-egress-lockdown.log',
+                                           str(log_path))
+                shell = (
+                    'python3() { return "$fake_cleanup_status"; }\n'
+                    f'status={primary_status}\n'
+                    'acquisition_cleanup_done=0\ncleanup_status=0\n'
+                    f'{function}\n'
+                    'acquisition_cleanup\ncleanup_return=$?\n'
+                    'printf "status=%s cleanup_return=%s done=%s\\n" '
+                    '"$status" "$cleanup_return" "$acquisition_cleanup_done"\n')
+                completed = subprocess.run(
+                    ['bash', '-c', shell], text=True, capture_output=True,
+                    env={**os.environ,
+                         'fake_cleanup_status': str(cleanup_status)}, check=True)
+                self.assertIn(f'status={expected_status} cleanup_return={cleanup_status} done=1',
+                              completed.stdout)
+                if cleanup_status:
+                    self.assertIn(f'egress lockdown cleanup failed with status {cleanup_status}',
+                                  log_path.read_text())
 
     def test_model_acquisition_low_disk_guard_precedes_pinned_model_pull(self):
         source = (Path(__file__).resolve().parents[1] /
