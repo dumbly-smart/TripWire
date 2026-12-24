@@ -41,7 +41,8 @@ GUEST_ARTIFACT_NAMES = (
     'environment.lock.json', 'environment.tcg.lock.json',
     'model-install.log', 'model-acquisition-preflight.log', 'model.lock.json',
     'phase3-model-lock.json', 'phase5-model-lock.json', 'phase3-corpus.log',
-    'phase3-manifest.json', 'phase3-summary.json', 'phase3-runs.jsonl',
+    'phase3-manifest.json', 'phase3-archive-manifest.json', 'phase3-archive-validation.log',
+    'phase3-summary.json', 'phase3-runs.jsonl',
     'phase3-calls.jsonl', 'phase3-events.jsonl', 'phase3-joined.jsonl',
     'phase3-orphan-events.jsonl', 'phase3-egress-lockdown.log',
     'phase3-agent-account.log', 'phase3-loader.log', 'phase3-runner.log',
@@ -122,9 +123,11 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
-        required.update({'phase3-model-lock.json', 'phase3-manifest.json', 'phase3-runs.jsonl',
+        required.update({'phase3-model-lock.json', 'phase3-manifest.json',
+                         'phase3-archive-manifest.json', 'phase3-runs.jsonl',
                          'phase3-calls.jsonl', 'phase3-events.jsonl',
-                         'phase3-joined.jsonl', 'phase3-summary.json'})
+                         'phase3-joined.jsonl', 'phase3-orphan-events.jsonl',
+                         'phase3-summary.json'})
     if phase5 or phase7:
         required.update({'phase5-model-lock.json', 'phase5-manifest.json', 'phase5-runs.jsonl',
                          'phase5-calls.jsonl', 'phase5-events.jsonl',
@@ -996,6 +999,37 @@ def validate_phase3_corpus_bundle(files, *, task_ids, seeds, model_config,
         successes = sum(row.get('success') is True for row in runs)
         if type(summary.get('success_count')) is not int or summary.get('success_count') != successes:
             errors.append('phase3-summary.json success_count does not match Phase 3 runs')
+
+    # Recompute the join from the archived raw files. Counts in a summary alone
+    # cannot prove that the calls and event payloads that produced them arrived.
+    try:
+        sys.path.insert(0, str(ROOT))
+        from eval.validate_benign_archive import validate_bundle
+        archive_names = {
+            'manifest.json': 'phase3-manifest.json',
+            'runs.jsonl': 'phase3-runs.jsonl',
+            'calls.jsonl': 'phase3-calls.jsonl',
+            'events.jsonl': 'phase3-events.jsonl',
+            'joined.jsonl': 'phase3-joined.jsonl',
+            'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+            'corpus-summary.json': 'phase3-summary.json',
+        }
+        archive_files = {name: files[archive_name]
+                         for name, archive_name in archive_names.items()
+                         if archive_name in files}
+        archive_manifest = None
+        if 'phase3-archive-manifest.json' in files:
+            try:
+                archive_manifest = json.loads(files['phase3-archive-manifest.json'])
+            except (TypeError, ValueError):
+                errors.append('phase3-archive-manifest.json is malformed')
+        archive_errors, _ = validate_bundle(
+            archive_files,
+            expected_pairs={(task_id, seed) for task_id in task_ids for seed in seeds},
+            verify_manifest=archive_manifest)
+        errors.extend(f'benign archive: {error}' for error in archive_errors)
+    except (ImportError, TypeError, ValueError, KeyError) as exc:
+        errors.append(f'benign archive validation failed: {exc}')
     return errors
 
 
@@ -2632,6 +2666,8 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase5-model-lock.json': '/opt/tripwire/PHASE5_MODEL_LOCK',
                    'phase3-corpus.log': '/root/phase3-corpus.log',
                    'phase3-manifest.json': '/opt/tripwire/PHASE3_RUN_DIR/manifest.json',
+                   'phase3-archive-manifest.json': '/opt/tripwire/PHASE3_RUN_DIR/archive-manifest.json',
+                   'phase3-archive-validation.log': '/opt/tripwire/PHASE3_RUN_DIR/archive-validation.log',
                    'phase3-summary.json': '/opt/tripwire/PHASE3_RUN_DIR/corpus-summary.json',
                    'phase3-runs.jsonl': '/opt/tripwire/PHASE3_RUN_DIR/runs.jsonl',
                    'phase3-calls.jsonl': '/opt/tripwire/PHASE3_RUN_DIR/calls.jsonl',

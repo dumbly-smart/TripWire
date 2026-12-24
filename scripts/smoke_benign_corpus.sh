@@ -123,6 +123,8 @@ sink_pid=
 python3 -m eval.summarize_benign --events "$run_dir/events.jsonl" \
     --calls "$run_dir/calls.jsonl" --runs "$run_dir/runs.jsonl" \
     --output-dir "$run_dir" >"$run_dir/summary.log"
+python3 -m eval.validate_benign_archive --run-dir "$run_dir" \
+    --task-dir "$task_dir" --seeds "${seeds[@]}" >"$run_dir/archive-validation.log"
 python3 - "$run_dir" "$run_status" <<'PY'
 import json
 from pathlib import Path

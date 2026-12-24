@@ -362,12 +362,34 @@ class ImageVerificationTests(unittest.TestCase):
             'phase3-calls.jsonl': '',
             'phase3-events.jsonl': '',
             'phase3-joined.jsonl': '',
+            'phase3-orphan-events.jsonl': '',
             'phase3-summary.json': json.dumps({
                 'run_count': len(runs), 'tool_call_count': 0,
                 'success_count': sum(row['success'] for row in runs),
-                'join_metrics': {}, 'stats_record_count': 0, 'dropped_events': 0,
+                'join_metrics': {
+                    'event_count': 0, 'stats_records': 0, 'assigned_events': 0,
+                    'orphan_events': 0, 'ambiguous_events': 0,
+                },
+                'stats_record_count': 0, 'dropped_events': 0,
             }),
         }
+        from eval.validate_benign_archive import validate_bundle
+        archive_names = {
+            'manifest.json': 'phase3-manifest.json',
+            'runs.jsonl': 'phase3-runs.jsonl',
+            'calls.jsonl': 'phase3-calls.jsonl',
+            'events.jsonl': 'phase3-events.jsonl',
+            'joined.jsonl': 'phase3-joined.jsonl',
+            'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+            'corpus-summary.json': 'phase3-summary.json',
+        }
+        archive_files = {name: files[archive_name]
+                         for name, archive_name in archive_names.items()}
+        archive_errors, archive_manifest = validate_bundle(
+            archive_files, expected_pairs={(task, seed) for task in task_ids for seed in seeds})
+        if archive_errors:
+            raise AssertionError(f'invalid Phase3 test fixture: {archive_errors}')
+        files['phase3-archive-manifest.json'] = json.dumps(archive_manifest)
         expectations = {'task_ids': task_ids, 'seeds': seeds,
                         'model_config': config, 'selected_model_lock': lock}
         return files, expectations
