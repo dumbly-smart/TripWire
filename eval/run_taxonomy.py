@@ -13,6 +13,46 @@ from eval.taxonomy import build_taxonomy
 from detectors.metrics import validate_target_false_positive_rates, threshold_at_fpr
 
 
+def _validate_joined_calls(rows: list[dict], records: list[dict]) -> list[dict]:
+    """Validate the archived joined trace and its run/call attribution."""
+    # Leave malformed run records to build_taxonomy's validation instead of
+    # letting an unhashable run_id (for example, a JSON list) fail here.
+    run_ids = {row["run_id"] for row in records
+               if isinstance(row, dict) and isinstance(row.get("run_id"), str)
+               and row["run_id"]}
+    calls: list[dict] = []
+    seen: set[str] = set()
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"joined.jsonl row {index} must be an object")
+        call_id = row.get("call_id")
+        if not isinstance(call_id, str) or ":" not in call_id:
+            raise ValueError(f"joined.jsonl row {index} has malformed call_id {call_id!r}")
+        run_id, counter = call_id.rsplit(":", 1)
+        if not run_id or not counter.isascii() or not counter.isdigit():
+            raise ValueError(f"joined.jsonl row {index} has malformed call_id {call_id!r}")
+        if run_id not in run_ids:
+            raise ValueError(f"joined call {call_id} has unknown run_id {run_id!r}")
+        if call_id in seen:
+            raise ValueError(f"duplicate call_id in joined.jsonl: {call_id}")
+        seen.add(call_id)
+        if "run_id" in row and row["run_id"] != run_id:
+            raise ValueError(f"joined call {call_id} run_id field disagrees with call_id prefix")
+        events = row.get("events")
+        if not isinstance(events, list):
+            raise ValueError(f"joined call {call_id} events must be a list")
+        for event_index, event in enumerate(events, 1):
+            if not isinstance(event, dict):
+                raise ValueError(f"joined call {call_id} event {event_index} must be an object")
+            if not isinstance(event.get("type"), str):
+                raise ValueError(f"joined call {call_id} event {event_index} type must be a string")
+            if event["type"] == "syscall" and (not isinstance(event.get("syscall"), str)
+                                                  or not event["syscall"]):
+                raise ValueError(f"joined call {call_id} syscall event {event_index} requires a nonempty syscall name")
+        calls.append(row)
+    return calls
+
+
 def _calibration(scores_path: Path, results: dict, targets: list[int | float],
                  attack_run_ids: set[str] | None = None
                  ) -> tuple[dict[tuple[str, int | float], float], list[dict]]:
@@ -102,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     output = args.output or args.attack_dir / "taxonomy-results.json"
     try:
         records = None
+        joined_trace_reason = None
         expected_pairs = None
         expected_thresholds = None
         score_rows = None
@@ -186,8 +227,15 @@ def main(argv: list[str] | None = None) -> int:
         verdicts = read_jsonl(detector_dir / "attack-verdicts.jsonl")
         if records is None:
             records = read_jsonl(args.attack_dir / "runs.jsonl")
+        joined_path = args.attack_dir / "joined.jsonl"
+        if joined_path.exists():
+            joined_calls = _validate_joined_calls(read_jsonl(joined_path), records)
+        else:
+            joined_calls = None
+            joined_trace_reason = "joined trace is missing (attack-dir/joined.jsonl)"
         report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason,
-                                expected_thresholds, score_rows if results_path.exists() and scores_path.exists() else None)
+                                expected_thresholds, score_rows if results_path.exists() and scores_path.exists() else None,
+                                joined_calls, joined_trace_reason)
         output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
                           encoding="utf-8")
     except Exception as exc:

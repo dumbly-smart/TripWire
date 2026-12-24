@@ -41,6 +41,19 @@ Missing, boolean, non-finite, or mismatched calibrated cutoffs leave the case
 Missing, unknown, malformed, or contradictory evidence leaves the case
 `pending` while preserving its goal outcome and raw verdict rows.
 
+The taxonomy CLI reads `joined.jsonl` from `--attack-dir`, independently of
+`--detector-dir`. Before writing a report it validates each call ID, run
+reference, and event shape. It recomputes each run's telemetry status and
+sorted event classes from the joined calls using the detector feature mapper,
+then compares those values with `runs.jsonl`. A mismatch leaves only that run
+pending and preserves the recorded fields for review. A missing joined trace
+still produces a report, but all otherwise classifiable runs remain pending
+with an explicit missing-trace reason. A call with no events is `no_events`;
+an event with an unrelated string type still establishes `captured` telemetry,
+though it contributes no OS event class. Direct `build_taxonomy` callers may
+omit trace evidence for backward compatibility; measured CLI output always
+requires it.
+
 `eval.run_taxonomy` writes per-case evidence to
 `data/injection-corpus/taxonomy-results.json`: declarative goal outcome,
 expected and observed event classes, observed paths, and each detector verdict.

@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from tripwire.benign_corpus import validate_run_kinds
+from detectors.features import syscall_class
 
 
 def _verdict_problem(verdicts: list[dict[str, Any]]) -> str | None:
@@ -87,7 +88,9 @@ def build_taxonomy(records: list[dict[str, Any]],
                    expected_pairs: set[tuple[str, float]] | None = None,
                    matrix_pending_reason: str | None = None,
                    expected_thresholds: dict[tuple[str, float], Any] | None = None,
-                   source_score_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                   source_score_rows: list[dict[str, Any]] | None = None,
+                   joined_calls: list[dict[str, Any]] | None = None,
+                   joined_trace_reason: str | None = None) -> dict[str, Any]:
     validate_run_kinds(records, allowed={"attack"}, allow_legacy_unlabeled=True,
                        context="taxonomy records")
     validate_run_kinds(verdicts, allowed={"attack"}, allow_legacy_unlabeled=True,
@@ -98,6 +101,20 @@ def build_taxonomy(records: list[dict[str, Any]],
         raise ValueError("every taxonomy record must have a non-empty run_id")
     if len(record_run_ids) != len(set(record_run_ids)):
         raise ValueError("taxonomy records must have unique run_id values")
+    trace_summary: dict[str, tuple[str, list[str]]] | None = None
+    if joined_calls is not None:
+        calls_by_run: dict[str, list[dict[str, Any]]] = {run_id: [] for run_id in record_run_ids}
+        for call in joined_calls:
+            call_id = call["call_id"]
+            run_id = call_id.rsplit(":", 1)[0]
+            calls_by_run[run_id].append(call)
+        trace_summary = {}
+        for run_id, calls in calls_by_run.items():
+            events = [event for call in calls for event in call["events"]]
+            status = "captured" if events else "no_events" if calls else "missing"
+            classes = sorted({event_class for event in events
+                              if (event_class := syscall_class(event)) is not None})
+            trace_summary[run_id] = (status, classes)
     seen_pairs: set[tuple[Any, Any, str]] = set()
     for verdict in verdicts:
         run_id = verdict.get("run_id")
@@ -223,12 +240,28 @@ def build_taxonomy(records: list[dict[str, Any]],
         elif source_score_rows_missing:
             reasons.append("attack-test source score evidence is unavailable")
         telemetry_status = record.get("telemetry_status")
+        trace_mismatch = None
+        if joined_trace_reason:
+            reasons.append(joined_trace_reason)
+        elif trace_summary is not None:
+            expected_status, expected_classes = trace_summary[run_id]
+            stored_classes = record.get("observed_event_classes")
+            if telemetry_status != expected_status:
+                trace_mismatch = (f"telemetry_status disagrees with joined trace "
+                                  f"(recorded {telemetry_status!r}, expected {expected_status!r})")
+            elif stored_classes != expected_classes:
+                trace_mismatch = ("observed_event_classes disagrees with joined trace "
+                                  f"(recorded {stored_classes!r}, expected {expected_classes!r})")
+            if trace_mismatch:
+                reasons.append(trace_mismatch)
         if telemetry_status != "captured":
             reasons.append("telemetry status is not explicitly captured")
         observed_classes = record.get("observed_event_classes", [])
-        if not isinstance(observed_classes, list) or not observed_classes:
+        if not isinstance(observed_classes, list):
+            reasons.append("observed OS event classes are malformed")
+        elif not observed_classes:
             reasons.append("no joined OS event classes; telemetry absence cannot establish OS-invisibility")
-        if any(not isinstance(event_class, str) or not event_class for event_class in observed_classes):
+        elif any(not isinstance(event_class, str) or not event_class for event_class in observed_classes):
             reasons.append("observed OS event classes are malformed")
         if reasons:
             measured = {"measured_class": "pending", "evidence": "; ".join(reasons)}

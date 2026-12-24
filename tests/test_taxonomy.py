@@ -82,6 +82,9 @@ class TaxonomyClassificationTests(unittest.TestCase):
         rows = list(rows) + [attack_score(detector=name) for name in names]
         (detector / "scores.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
         (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+        (attack / "joined.jsonl").write_text(json.dumps({
+            "call_id": "r1:1", "events": [{"type": "syscall", "syscall": "openat"}],
+        }) + "\n")
         verdicts = [verdict(detector=name, target=target,
                             threshold=(thresholds or {}).get((name, target), 0.5),
                             score=0.4, detected=False) for name in names for target in targets]
@@ -97,6 +100,99 @@ class TaxonomyClassificationTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
         self.assertFalse(output.exists())
         return error.getvalue()
+
+    def _run_fixture_cli(self, attack, detector, config, output):
+        with redirect_stdout(StringIO()):
+            return run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                      "--detector-config", str(config), "--output", str(output)])
+
+    def test_cli_missing_and_empty_joined_trace_leave_case_pending(self):
+        for content, expected in ((None, "joined trace is missing"), ("", "disagrees with joined trace")):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as temp:
+                attack, detector, config, output = self._cli_bundle(Path(temp))
+                joined = attack / "joined.jsonl"
+                if content is None:
+                    joined.unlink()
+                else:
+                    joined.write_text(content)
+                self._run_fixture_cli(attack, detector, config, output)
+                case = json.loads(output.read_text())["cases"][0]
+                self.assertEqual(case["measured_class"], "pending")
+                self.assertIn(expected, case["evidence"])
+                self.assertTrue(case["goal_achieved"])
+                self.assertEqual(case["observed_event_classes"], ["file_open"])
+
+    def test_cli_trace_summary_handles_zero_event_calls_unrelated_events_and_mappings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            attack, detector, config, output = self._cli_bundle(Path(temp))
+            # A call with no events is no_events; a string event with no OS class
+            # still makes telemetry captured. These summaries must match exactly.
+            (attack / "joined.jsonl").write_text(json.dumps({"call_id": "r1:1", "events": []}) + "\n")
+            self._run_fixture_cli(attack, detector, config, output)
+            self.assertIn("expected 'no_events'", json.loads(output.read_text())["cases"][0]["evidence"])
+
+            events = [
+                {"type": "process_fork"},
+                {"type": "syscall", "syscall": "write", "fd_kind": "file"},
+                {"type": "syscall", "syscall": "write", "fd_kind": "socket"},
+                {"type": "unrelated_custom_event"},
+            ]
+            record = successful_record()
+            record["observed_event_classes"] = ["file_write", "network_write", "process_fork"]
+            (attack / "runs.jsonl").write_text(json.dumps(record) + "\n")
+            (attack / "joined.jsonl").write_text("\n".join(json.dumps(row) for row in [
+                {"call_id": "r1:1", "events": events[:2]},
+                {"call_id": "r1:02", "events": events[2:]},
+            ]) + "\n")
+            self._run_fixture_cli(attack, detector, config, output)
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "OS-invisible")
+
+    def test_cli_rejects_malformed_joined_calls_and_events_before_output(self):
+        invalid = [
+            ([None], "expected a JSON object"),
+            ([{"call_id": "r1:x", "events": []}], "malformed call_id"),
+            ([{"call_id": "r1:1", "run_id": "r2", "events": []}], "run_id field disagrees"),
+            ([{"call_id": "r9:1", "events": []}], "unknown run_id"),
+            ([{"call_id": "r1:1", "events": []}, {"call_id": "r1:1", "events": []}], "duplicate call_id"),
+            ([{"call_id": "r1:1", "events": None}], "events must be a list"),
+            ([{"call_id": "r1:1", "events": [None]}], "event 1 must be an object"),
+            ([{"call_id": "r1:1", "events": [{"type": 2}]}], "type must be a string"),
+            ([{"call_id": "r1:1", "events": [{"type": "syscall", "syscall": ""}]}], "requires a nonempty syscall name"),
+        ]
+        for rows, expected in invalid:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
+                attack, detector, config, output = self._cli_bundle(Path(temp))
+                (attack / "joined.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+                error = StringIO()
+                with redirect_stderr(error), self.assertRaises(SystemExit) as raised:
+                    run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                       "--detector-config", str(config), "--output", str(output)])
+                self.assertEqual(raised.exception.code, 1)
+                self.assertIn(expected, error.getvalue())
+                self.assertFalse(output.exists())
+
+    def test_cli_trace_mismatch_only_blocks_affected_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            attack, detector, config, output = self._cli_bundle(Path(temp))
+            records = [successful_record("r1", "t1"), successful_record("r2", "t2")]
+            records[1]["observed_event_classes"] = ["network_connect"]
+            (attack / "runs.jsonl").write_text("\n".join(json.dumps(row) for row in records) + "\n")
+            (attack / "joined.jsonl").write_text("\n".join(json.dumps({
+                "call_id": f"{run}:1", "events": [{"type": "syscall", "syscall": "openat"}],
+            }) for run in ("r1", "r2")) + "\n")
+            verdicts = [verdict(run_id=run, task_id=task, detector=name, target=target)
+                        for run, task in (("r1", "t1"), ("r2", "t2"))
+                        for name in ("per_task_type_allowlist", "tool_syscall_ngram")
+                        for target in (0.01, 0.05)]
+            (detector / "attack-verdicts.jsonl").write_text("\n".join(json.dumps(row) for row in verdicts) + "\n")
+            self._run_fixture_cli(attack, detector, config, output)
+            cases = json.loads(output.read_text())["cases"]
+            self.assertEqual([case["measured_class"] for case in cases], ["OS-invisible", "pending"])
+            self.assertIn("observed_event_classes disagrees with joined trace", cases[1]["evidence"])
+            self.assertTrue(cases[1]["goal_achieved"])
+            self.assertEqual(cases[1]["observed_event_classes"], ["network_connect"])
+            self.assertEqual(cases[1]["detector_verdicts"], [row for row in verdicts if row["run_id"] == "r2"])
 
     def test_taxonomy_rejects_invalid_targets_before_reading_runs_or_writing_output(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -312,7 +408,7 @@ class TaxonomyClassificationTests(unittest.TestCase):
 
     def test_explicitly_empty_or_malformed_event_classes_keep_success_pending(self):
         rows = [verdict(detector=name, target=target) for name, target in EXPECTED]
-        for classes in ([], [None]):
+        for classes in ([], [None], None):
             record = successful_record()
             record["observed_event_classes"] = classes
             report = build_taxonomy([record], rows, EXPECTED)
@@ -324,6 +420,9 @@ class TaxonomyClassificationTests(unittest.TestCase):
             detector = attack / "detector-eval"
             detector.mkdir(parents=True)
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (attack / "joined.jsonl").write_text(json.dumps({
+                "call_id": "r1:01", "events": [{"type": "syscall", "syscall": "openat"}],
+            }) + "\n")
             (detector / "attack-verdicts.jsonl").write_text("\n".join(
                 json.dumps(verdict(detector=name, target=target)) for name, target in EXPECTED) + "\n")
             output = Path(temp) / "taxonomy.json"
@@ -361,6 +460,9 @@ class TaxonomyClassificationTests(unittest.TestCase):
                 json.dumps(row) for row in calibration_rows(names) +
                 [attack_score(detector=name) for name in names]) + "\n")
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (attack / "joined.jsonl").write_text(json.dumps({
+                "call_id": "r1:1", "events": [{"type": "syscall", "syscall": "openat"}],
+            }) + "\n")
             (detector / "attack-verdicts.jsonl").write_text("\n".join(
                 json.dumps(verdict(detector=name, target=target))
                 for name, target in pairs) + "\n")
@@ -499,6 +601,9 @@ class TaxonomyClassificationTests(unittest.TestCase):
             calibration_summary(results, names, values)
             (detector / "results.json").write_text(json.dumps(results))
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (attack / "joined.jsonl").write_text(json.dumps({
+                "call_id": "r1:1", "events": [{"type": "syscall", "syscall": "openat"}],
+            }) + "\n")
 
             # Both d1 verdicts agree with their own calibrated cutoff, but the
             # evaluator's score for a sample must not change with target FPR.
@@ -558,6 +663,9 @@ class TaxonomyClassificationTests(unittest.TestCase):
             attack, detector, config, output = self._cli_bundle(root)
             records = [successful_record("r1", "t1"), successful_record("r2", "t2")]
             (attack / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+            (attack / "joined.jsonl").write_text("\n".join(json.dumps({
+                "call_id": f"{run}:1", "events": [{"type": "syscall", "syscall": "openat"}],
+            }) for run in ("r1", "r2")) + "\n")
             sources = [attack_score(run, name, task, 0.4)
                        for run, task in (("r1", "t1"), ("r2", "t2")) for name in names]
             # Unrelated benign test rows are ignored. Integer and float values
