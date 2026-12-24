@@ -1047,7 +1047,10 @@ class ImageVerificationTests(unittest.TestCase):
                 'model_config_sha256': vm._paired_hash(config),
                 'guest_memory_mib': 2048,
                 'guest_memtotal_mib': 1940,
-                'root_free_bytes': vm.MODEL_ACQUISITION_MIN_FREE_BYTES + 4096,
+                'root_device': '/dev/vda1',
+                'root_capacity_bytes': 16_105_058_304,
+                'root_free_bytes': vm.MODEL_ACQUISITION_MIN_FREE_BYTES,
+                'root_resize_status': 0,
                 'minimum_free_bytes': vm.MODEL_ACQUISITION_MIN_FREE_BYTES,
                 'runtime_archive_cached': True,
                 'model_inference_started': False, 'agent_started': False,
@@ -1065,6 +1068,7 @@ class ImageVerificationTests(unittest.TestCase):
                 'sink_started': False, 'tracer_started': False,
             }),
             'model-acquisition.log': 'pinned model acquisition completed\n',
+            'model-acquisition-preflight.log': 'growpart and resize2fs completed\n',
             'model-acquisition-egress-lockdown.log': 'loopback restored\n',
             'model-candidate-lock.json': json.dumps(lock),
         }
@@ -1098,6 +1102,8 @@ class ImageVerificationTests(unittest.TestCase):
                 model_config_sha256='0' * 64)),
             ('guest disk preflight', lambda preflight, result: preflight.update(
                 root_free_bytes=vm.MODEL_ACQUISITION_MIN_FREE_BYTES - 1)),
+            ('root filesystem growth', lambda preflight, result: preflight.update(
+                root_resize_status=127)),
             ('runtime archive', lambda preflight, result: preflight.update(
                 runtime_archive_cached=False)),
             ('preflight agent_started', lambda preflight, result: preflight.update(
@@ -1132,6 +1138,18 @@ class ImageVerificationTests(unittest.TestCase):
                     Path(directory), files,
                     vm.required_guest_artifacts(model_acquisition=True))
                 self.assertFalse((Path(directory) / 'COMPLETE.json').exists())
+
+    def test_model_acquisition_failures_never_promote_candidate_lock(self):
+        for failure, cleanup_log in (
+                ('pull', 'model download failed'),
+                ('cleanup', 'egress lockdown cleanup failed with status 1')):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                files, _, _ = self.model_acquisition_bundle()
+                files['model-acquisition-egress-lockdown.log'] = cleanup_log
+                destination = Path(directory) / 'model.low-memory.lock.json'
+                self.assertFalse(vm.promote_model_lock(
+                    {'status': 1, 'files': files}, 'model-candidate-lock.json', destination))
+                self.assertFalse(destination.exists())
 
     def test_model_acquisition_preserves_and_rejects_different_existing_profile_lock(self):
         files, config, lock = self.model_acquisition_bundle()
@@ -1394,6 +1412,31 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('MODEL_ACQUISITION=false', disabled)
         self.assertIn('[ "$MODEL_ACQUISITION" != true ]', enabled)
         self.assertIn('[ "$MODEL_ACQUISITION" != true ]', disabled)
+
+    def test_model_acquisition_runs_egress_lockdown_with_python(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
+
+        self.assertIn('python3 /opt/tripwire/scripts/lockdown_egress.py', template)
+        self.assertNotIn('bash /opt/tripwire/scripts/lockdown_egress.py', template)
+        self.assertIn('cleanup_status=$?', template)
+        self.assertIn('egress lockdown cleanup failed with status %s\\n', template)
+        self.assertIn('if [ "$status" -eq 0 ]; then\n            status=$cleanup_status', template)
+        self.assertIn('command -v growpart', template)
+        self.assertIn('command -v resize2fs', template)
+        self.assertIn('root_capacity_bytes\': shutil.disk_usage(\'/\').total', template)
+        self.assertIn('root_resize_status\': int(sys.argv[4])', template)
+
+    def test_model_acquisition_low_disk_guard_precedes_pinned_model_pull(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
+
+        self.assertEqual(vm.MODEL_ACQUISITION_MIN_FREE_BYTES, 8 * 1024**3)
+        self.assertIn("preflight['root_free_bytes'] < preflight['minimum_free_bytes']", template)
+        self.assertLess(template.index("preflight['root_free_bytes'] < preflight['minimum_free_bytes']"),
+                        template.index('install_local_model.sh --record-lock'))
 
     def test_guest_startup_cleanup_rejects_untrusted_run_directory_names(self):
         with self.assertRaisesRegex(ValueError, 'unexpected name'):

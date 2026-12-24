@@ -39,7 +39,7 @@ GUEST_ARTIFACT_NAMES = (
     'smoke-agent-join.log', 'smoke-events.jsonl', 'phase2-events.jsonl',
     'phase2-calls.jsonl', 'phase2-joins.jsonl', 'phase2-join-report.json',
     'environment.lock.json', 'environment.tcg.lock.json',
-    'model-install.log', 'model.lock.json',
+    'model-install.log', 'model-acquisition-preflight.log', 'model.lock.json',
     'phase3-model-lock.json', 'phase5-model-lock.json', 'phase3-corpus.log',
     'phase3-manifest.json', 'phase3-summary.json', 'phase3-runs.jsonl',
     'phase3-calls.jsonl', 'phase3-events.jsonl', 'phase3-joined.jsonl',
@@ -99,7 +99,8 @@ GUEST_ARTIFACT_NAMES = (
     'paired-injection-finalize.log', 'paired-direct-finalize.log',
     'paired-egress-lockdown.log', 'paired-agent-account.log',
     'paired-all-manifest.json', 'paired-all-bundle.b64',
-    'model-acquisition.log', 'model-acquisition-preflight.json', 'model-acquisition-result.json',
+    'model-acquisition.log', 'model-acquisition-preflight.json', 'model-acquisition-preflight.log',
+    'model-acquisition-result.json',
     'model-acquisition-egress-lockdown.log', 'model-candidate-lock.json',
 )
 
@@ -173,6 +174,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
         required.update({'paired-all-manifest.json', 'paired-all-bundle.b64'})
     if model_acquisition:
         required.update({'model-acquisition-preflight.json',
+                         'model-acquisition-preflight.log',
                          'model-acquisition-result.json',
                          'model-acquisition.log', 'model-acquisition-egress-lockdown.log',
                          'model-candidate-lock.json'})
@@ -212,6 +214,13 @@ def validate_model_acquisition_bundle(files, *, model_config, guest_memory_mib,
     if (type(preflight.get('guest_memory_mib')) is not int or
             preflight.get('guest_memory_mib') != guest_memory_mib or guest_memory_mib < 2048):
         errors.append('model acquisition preflight memory does not match QEMU settings')
+    if (not isinstance(preflight.get('root_device'), str) or
+            not preflight.get('root_device', '').startswith('/dev/') or
+            type(preflight.get('root_capacity_bytes')) is not int or
+            preflight.get('root_capacity_bytes', 0) <= 0 or
+            type(preflight.get('root_resize_status')) is not int or
+            preflight.get('root_resize_status') != 0):
+        errors.append('model acquisition root filesystem growth evidence is invalid')
     free_bytes = preflight.get('root_free_bytes')
     minimum_free = preflight.get('minimum_free_bytes')
     if (type(free_bytes) is not int or free_bytes < MODEL_ACQUISITION_MIN_FREE_BYTES or
@@ -1743,7 +1752,8 @@ def guest_startup_cleanup_commands(phase3_run_dir, phase6_run_dir, *, phase5, ph
     logs = (
         '/root/setup.log', '/root/setup-repeat.log', '/root/acceptance.log',
         '/root/smoke.log', '/root/smoke-agent-join.log', '/root/model-install.log',
-        '/root/model-acquisition-preflight.json', '/root/model-acquisition-result.json',
+        '/root/model-acquisition-preflight.json', '/root/model-acquisition-preflight.log',
+        '/root/model-acquisition-result.json',
         '/root/model-candidate-lock.json', '/root/model-acquisition-egress-lockdown.log',
         '/root/model-install.log', '/root/phase3-corpus.log', '/root/phase6-reference.log',
         '/root/phase5-injections.log', '/root/phase6-mimicry.log',
@@ -2362,7 +2372,28 @@ if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" != true ]; then
 fi
 if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=model-acquisition-only' > /dev/ttyS0
-    python3 - "MODEL_ACQUISITION_CONFIG" GUEST_MEMORY_MIB <<'PY' > /root/model-acquisition-preflight.json
+    root_resize_status=0
+    root_device=$(findmnt -n -o SOURCE / 2>> /root/model-acquisition-preflight.log)
+    root_parent=$(lsblk -no PKNAME "$root_device" 2>> /root/model-acquisition-preflight.log)
+    root_partition=$(lsblk -no PARTN "$root_device" 2>> /root/model-acquisition-preflight.log)
+    if [ -z "$root_device" ] || [ -z "$root_parent" ] || [ -z "$root_partition" ]; then
+        printf 'could not identify root device and partition for safe growth\n' >> /root/model-acquisition-preflight.log
+        root_resize_status=1
+    elif ! command -v growpart >/dev/null 2>&1; then
+        printf 'required root growth tool is missing: growpart\n' >> /root/model-acquisition-preflight.log
+        root_resize_status=1
+    elif ! command -v resize2fs >/dev/null 2>&1; then
+        printf 'required root filesystem growth tool is missing: resize2fs\n' >> /root/model-acquisition-preflight.log
+        root_resize_status=1
+    else
+        growpart "/dev/$root_parent" "$root_partition" >> /root/model-acquisition-preflight.log 2>&1
+        root_resize_status=$?
+        if [ "$root_resize_status" -eq 0 ]; then
+            resize2fs "$root_device" >> /root/model-acquisition-preflight.log 2>&1
+            root_resize_status=$?
+        fi
+    fi
+    python3 - "MODEL_ACQUISITION_CONFIG" GUEST_MEMORY_MIB "$root_device" "$root_resize_status" <<'PY' > /root/model-acquisition-preflight.json
 import hashlib
 import json
 from pathlib import Path
@@ -2381,7 +2412,10 @@ preflight = {
     'guest_memory_mib': int(sys.argv[2]),
     'guest_memtotal_mib': int(next(line.split()[1] for line in
         Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:')))//1024,
+    'root_device': sys.argv[3],
+    'root_capacity_bytes': shutil.disk_usage('/').total,
     'root_free_bytes': shutil.disk_usage('/').free,
+    'root_resize_status': int(sys.argv[4]),
     'minimum_free_bytes': 8 * 1024**3,
     'runtime_archive_cached': runtime_archive.is_file() and runtime_archive.stat().st_size > 0,
     'model_inference_started': False,
@@ -2392,6 +2426,7 @@ preflight = {
 }
 print(json.dumps(preflight, sort_keys=True))
 if (preflight['guest_memory_mib'] < 2048 or
+        preflight['root_resize_status'] != 0 or
         preflight['root_free_bytes'] < preflight['minimum_free_bytes'] or
         not preflight['runtime_archive_cached']):
     raise SystemExit(1)
@@ -2423,10 +2458,13 @@ PY
             status=${pipeline_status[1]}
         fi
     fi
-    bash /opt/tripwire/scripts/lockdown_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
-    lockdown_status=$?
-    if [ "$status" -eq 0 ] && [ "$lockdown_status" -ne 0 ]; then
-        status=$lockdown_status
+    python3 /opt/tripwire/scripts/lockdown_egress.py >> /root/model-acquisition-egress-lockdown.log 2>&1
+    cleanup_status=$?
+    if [ "$cleanup_status" -ne 0 ]; then
+        printf 'egress lockdown cleanup failed with status %s\n' "$cleanup_status" >> /root/model-acquisition-egress-lockdown.log
+        if [ "$status" -eq 0 ]; then
+            status=$cleanup_status
+        fi
     fi
     if [ "$status" -eq 0 ]; then
         python3 - "MODEL_ACQUISITION_CONFIG" <<'PY' > /root/model-acquisition-result.json
@@ -2544,6 +2582,7 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'model-install.log': '/root/model-install.log',
                    'model-acquisition.log': '/root/model-install.log',
                    'model-acquisition-preflight.json': '/root/model-acquisition-preflight.json',
+                   'model-acquisition-preflight.log': '/root/model-acquisition-preflight.log',
                    'model-acquisition-result.json': '/root/model-acquisition-result.json',
                    'model-acquisition-egress-lockdown.log': '/root/model-acquisition-egress-lockdown.log',
                    'model-candidate-lock.json': '/root/model-candidate-lock.json',
