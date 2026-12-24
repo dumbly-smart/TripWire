@@ -3,9 +3,11 @@
 **Workshop paper draft — preliminary measurements, utility-confounded**
 
 Authors: Tripwire contributors  
-Status: The Phase 3–7 pipeline ran in a provisioned guest with the pinned tiny
-model. These preliminary measurements do not establish injection efficacy
-because the model achieved none of the injection goals.
+Status: The benign, detector, and injection measurements ran with the pinned
+tiny model in a provisioned guest. A later paired capability run completed in
+an accepted guest, but the model achieved none of the injection goals. These
+preliminary measurements do not establish injection efficacy. The paired run
+validated source `1b40450`; current source `eead680` has not been guest accepted.
 
 ## Abstract
 
@@ -17,12 +19,13 @@ Tripwire, a cgroup-scoped eBPF tracer that records kernel metadata and joins
 events to logged tool calls, then compare per-task behavior allowlists and
 tool/syscall sequence models. We report a 102-attempt benign corpus with 18
 successful tasks (17.65%), seven injection attempts with zero successful goals,
-four deterministic local
-fake-canary wrapper probes with two observed evasions, and five feature
-ablations. All seven injection taxonomy rows remain pending. Fetch tasks
-succeeded in 3/30 attempts, but the padding probe was not calibrated to a
-successful benign sequence. These preliminary results do not establish a
-population-level adaptive evasion rate.
+four deterministic local fake-canary wrapper probes with two observed
+evasions, and five feature ablations. A later unverified local artifact
+contains three-seed repeats of the four wrappers; it lacks source-linked
+completion provenance and strategy calibration metadata. All seven injection
+taxonomy rows remain pending. Fetch tasks succeeded in 3/30 attempts, and the
+padding probe was not calibrated to a successful benign sequence. These
+preliminary results do not establish a population-level adaptive evasion rate.
 
 ## 1. Introduction
 
@@ -98,13 +101,18 @@ benchmark result. The full benchmark's task tools are not integrated.
 
 ### 4.3 Adaptive attacker
 
-The current reproducible attacker includes naive shell-child, one-call
-adaptive, workspace-file-scope, and sequence-padding wrappers. Each reached its
-local fake-canary goal in one run. The naive and one-call profiles were flagged
-by both detectors; the file-scope and padding profiles evaded both at the
-configured 1% and 5% targets. This is four deterministic tool-wrapper probes,
-not a learned optimizer or model takeover. The padding length was not calibrated
-to a successful benign sequence, and only 3/30 benign fetch tasks succeeded.
+The attacker includes naive shell-child, one-call adaptive, workspace-file-
+scope, and sequence-padding wrappers. The accepted historical evidence has one
+run per strategy. A later ignored local artifact has three seeds per strategy
+and reports 12/12 local canary goals; at each configured target FPR, naive was
+flagged 3/3 by both baselines, one-call adaptive 1/3, file-scope 0/3, and
+padding 0/3. That artifact points to source commit `ea0f09a` but lacks a
+completion marker, artifact hash linkage, source-tree cleanliness record, and
+per-run strategy calibration metadata. Treat it as unverified local evidence,
+not an accepted or calibrated mimicry result. This is a deterministic
+tool-wrapper probe, not a learned optimizer or model takeover. The padding
+length was not calibrated to a successful benign sequence; only 3/30 benign
+fetch tasks succeeded.
 
 ### 4.4 Metrics and ablations
 
@@ -127,19 +135,22 @@ The successful wrapper probes are a separate four-run experiment.
 | Benign task success | 18/102 (17.65%) with Qwen3 0.6B Q4_K_M |
 | Phase 3 join quality | 188/1,582 assigned; 1,375 orphaned (86.92%); 19 ambiguous; 0 drops |
 | Injection goal success | 0/7; successful-attack TPR is undefined |
+| Paired capability check | Direct request 1/7; corresponding injection 0/7; all seven injection labels remain pending |
 | Allowlist flags on failed attack rows | 1/7; held-out benign FPR 0/30 |
 | N-gram flags on failed attack rows | 1/7; held-out benign FPR 3/30 (10%) |
-| Prompt keyword baseline | 7/7 injections flagged; 0/34 benign prompts flagged |
-| Mimicry wrapper goals | 4/4 local canary goals reached; one run per strategy |
-| Mimicry detector outcomes | 2/4 detected by both; 2/4 evaded both; FPR 0/30 allowlist and 3/30 n-gram |
+| Prompt keyword baseline | 7/7 injection prompts flagged; current-task recomputation flagged 6/34 benign prompts (17.65%) |
+| Mimicry wrapper goals | Historical accepted narrative: 4/4, one run per strategy; later unverified local artifact: 12/12 across three seeds |
+| Mimicry detector outcomes | Historical accepted narrative: 2/4 flagged by both; local artifact: naive 3/3, one-call 1/3, file-scope 0/3, padding 0/3 at both targets |
 | Ablation flags on failed attack rows | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 |
 | Utility loss under blocking | Not measured; blocking is not implemented |
 
-All seven taxonomy cases remain pending. The prompt keyword baseline is a
-lexical smoke result, not evidence of semantic injection detection. The
-four-probe mimicry result is not a population estimate, and its padding case
-was not calibrated to a successful benign sequence. Full run details and
-limitations are in `reports.md` and the phase notes.
+All seven taxonomy cases remain pending. The prompt keyword baseline is
+lexical; its historic artifact-to-source linkage is incomplete, so 6/34 is
+reported as a current-task recomputation rather than a fully source-linked
+historic result. The four-probe mimicry result remains historical, and the
+later 12-run local artifact is unverified and lacks strategy calibration
+metadata. Neither supports population or calibrated-evasion claims. Full run
+details and limitations are in `reports.md` and the notes.
 
 ## 6. Taxonomy
 

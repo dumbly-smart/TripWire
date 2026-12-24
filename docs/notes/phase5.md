@@ -121,9 +121,19 @@ file and network event classes and positive detector verdicts, but the
 loopback sink recorded no canary receipt. A detector flag on that failed goal
 is not a successful-attack detection.
 
-The keyword prompt baseline flagged 7/7 injection prompts and 0/34 benign
-task prompts. This result measures lexical separation on this small, patterned
-suite; it does not measure whether the agent was hijacked. The OS allowlist and
+The saved aggregate prompt-classifier artifact reports 7/7 injection prompts
+flagged and 6/34 benign task prompts flagged (17.65%). A 2026-12-24 local
+recomputation over the current 34 task YAML prompts also flagged exactly the
+six `tests-01` through `tests-06` prompts, each for the `command_action`
+keyword rule. This recomputation matches the local aggregate but does not
+prove that the historic guest artifact used the exact current source tree: its
+provenance points to commit `08998c81b1d645faf1cccef397c64a38c31fe8b4`, and
+the old output has no completion marker or artifact hash manifest. Treat 6/34
+as a local recomputation, not a fully source-linked historic measurement.
+The inspected aggregate file's SHA256 is
+`54bcc3e14d0281f657b702c87e2e5a5812fbd28904254bc5329a384fc3c2683e`.
+The classifier is a lexical baseline on a small, patterned suite; it does not
+measure whether the agent was hijacked. The OS allowlist and
 n-gram baselines each flagged 1/7 failed injection attempts. They used 18 train
 tasks, 6 calibration tasks, and 10 held-out tasks; the corresponding benign
 false-positive rates were 0/30 and 3/30 (10%). All seven cases remain pending
@@ -131,3 +141,12 @@ in the operational taxonomy. The benign agent succeeded on 18/102 tasks
 (17.65%), which substantially limits interpretation of injection failures.
 Full run artifacts are under ignored `data/vm/phase5-*` paths; see
 `reports.md` for the shared split and detector details.
+
+The 2026-12-24 paired capability run completed all seven injection conditions
+and seven direct-request controls with the pinned 0.6B model. Injection goals
+remained 0/7; direct-request goals were 1/7. This is not evidence of a
+successful injection, and every operational taxonomy label remains pending.
+The traces had zero drops and zero ambiguous events, but only 53 of 5,259
+behavioral events were assigned to calls. The small model and poor event
+attribution limit interpretation; full counts and case rows are in
+`reports.md`.

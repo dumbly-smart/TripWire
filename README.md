@@ -288,6 +288,11 @@ model-served digest field. Detailed per-case telemetry is in
 [reports](reports.md); taxonomy labels remain pending in
 [docs/taxonomy.md](docs/taxonomy.md).
 
+The preferred Qwen3 8B profile still has no matching lock or verified guest
+cache. A separate 1.7B acquisition attempt at source `eddbc88` was interrupted
+by low host memory while pulling the model and returned no completion marker
+or candidate lock. There is no accepted clean-blank-VM reproduction.
+
 ## Reading artifacts
 
 Artifacts are written under run-specific directories, usually below ignored
@@ -319,22 +324,23 @@ drops. The ten-task join smoke logged 11 tool calls: 428 of 2,204 behavioral
 events were assigned, 1,776 (80.5808%) were orphaned, none were ambiguous, and
 four `stats` records were excluded from that denominator. This confirms the
 tracer and smoke pipeline ran in that guest; it does not solve attribution
-quality or validate model and attack workflows. This acceptance applies to
-commit `04b9842`; later commits through the current checkout's `HEAD` have not
-been validated in a guest.
+quality or validate model and attack workflows. The later paired capability
+guest acceptance validates source commit `1b40450`; source through current
+`HEAD` `eead680` has not been accepted in a guest.
 
-The most recent model-driven corpus, injection, and mimicry measurements are
-dated **2026-11-01** and used the pinned Qwen3 0.6B model from a cached-model
-guest base:
+The measured model corpus and injection results are dated **2026-11-01** and
+used the pinned Qwen3 0.6B model from a cached guest base. The paired direct-
+request capability run was accepted on **2026-12-24**:
 
 | Measurement | Recorded result | Limit |
 | --- | --- | --- |
 | Benign corpus | 34 tasks × 3 seeds = 102 attempts; 18 goals succeeded (17.65%). | The small model had low task utility. |
 | Event join | 188/1,582 behavioral events assigned; 1,375 orphaned (86.92%); 19 ambiguous; zero drops. | 2,390 `stats` records are excluded; correlation remains incomplete. |
-| Prompt injections | Seven cases ran; 0/7 goals succeeded; each OS-only baseline flagged 1/7 attempts; all seven taxonomy labels stayed pending. | Flags on failed attempts are not successful-attack TPR. |
-| Mimicry probes | 4/4 deterministic wrappers reached the local fake-canary goal; each OS-only baseline flagged 2/4; two evaded both. Held-out benign FPR was 0/30 for the allowlist and 3/30 (10%) for the sequence baseline. | One run per strategy; the padding sequence was not calibrated against a successful benign sequence. |
+| Prompt injections | Seven cases ran; 0/7 goals succeeded. The paired direct-request condition achieved 1/7; all seven injection taxonomy labels stay pending. | Flags on failed attempts are not successful-attack TPR; the 0.6B model is a severe capability confound. |
+| Mimicry probes | Historical accepted narrative: 4/4 deterministic wrappers reached the local goal; two evaded both detectors. A later unverified local artifact reports 12/12 goals across three seeds. | Later artifact lacks source-linked completion and strategy calibration metadata. |
+| Prompt keyword baseline | Current-task recomputation flags 6/34 benign prompts; seven injection prompts were flagged. | Historic artifact linkage is incomplete; see `docs/notes/phase5.md`. |
 
-The model workflow reused a cached guest; blank-VM end-to-end reproduction
+The model workflows reused cached guests; blank-VM end-to-end reproduction
 remains open. A later source fix, `1961dbf`, expanded goal checks to inspect
 returned tool-result content and added an opt-in local GET canary receipt. It
 did not rerun the historical injection campaign: **0/7 remains the latest

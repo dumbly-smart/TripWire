@@ -23,8 +23,9 @@
   `config/model.lock.json` inside the guest and returned with corpus artifacts.
 - Constrained-host profile: `config/model.low-memory.json` selects the official
   `qwen3:1.7b-q4_K_M` tag with the same generation settings. It is an explicit
-  utility confound, not interchangeable with the preferred 8B model. Its
-  manifest lock is kept separately as `config/model.low-memory.lock.json`.
+  utility confound, not interchangeable with the preferred 8B model. There is
+  no `config/model.low-memory.lock.json`; the 1.7B profile has no verified
+  model manifest lock and has not produced an accepted corpus run.
 - Last-resort profile: `config/model.tiny.json` selects
   `qwen3:0.6b-q4_K_M` for hosts that cannot safely allocate the larger guests.
   Treat it as a severe utility confound. The official catalog lists a 523 MB
@@ -87,6 +88,24 @@ tokens. Its 1 GiB guest verified the cached model and reached the corpus stage,
 but the host guard stopped it at 2,020/2,048 MiB available. It returned no task
 row or complete bundle; this does not show whether lower context improves
 inference. Keep that profile separate from research corpus settings.
+
+## Latest model acquisition status — 2026-12-24
+
+An acquisition attempt from source commit `eddbc88` used Qwen3
+`1.7b-q4_K_M`, Ollama 0.40.7, 2,048 MiB guest RAM, a 32 GiB overlay, and no
+guest swap. Host `MemAvailable` started at 6,801 MiB and fell to 3,167 MiB,
+below the runner's 4,096 MiB floor. The model pull stopped at 245 MB of about
+1.4 GB; the host sent QEMU SIGTERM. Only serial and QEMU logs transferred.
+There is no completion marker, candidate model lock, or model promotion. This
+was a host-resource interruption, not an accepted 1.7B measurement. The
+overlay is preserved but unsafe to reuse.
+
+The earlier host monitor recorded six samples from 4,635 to 4,912 MiB
+available. These are below the conservative 10,240 MiB recommendation for a
+2,048 MiB guest. That recommendation is a local retry heuristic, not a
+production threshold or a guarantee of model fit. No clean-blank-VM end-to-end
+reproduction has been accepted; current model-driven artifacts used a cached
+guest base.
 
 ## Accepted guest — 2026-10-22
 

@@ -46,6 +46,19 @@ model's low capability is a severe confound. The preferred Qwen3 8B profile in
 taxonomy labels remain pending. See [reports.md](reports.md) and
 [docs/taxonomy.md](docs/taxonomy.md) for interpretation.
 
+## Model acquisition interruption (2026-12-24)
+
+The attempt at source short SHA `eddbc88` used Qwen3 `1.7b-q4_K_M`, Ollama
+0.40.7, a 2,048 MiB guest, 32 GiB overlay, and no guest swap. Host available
+memory fell from 6,801 MiB to 3,167 MiB, below the 4,096 MiB floor. The pull
+stopped at 245 MB / about 1.4 GB and QEMU received SIGTERM. Only serial and
+QEMU logs transferred; there is no completion marker, candidate model lock,
+or promotion. This was a host-resource interruption. The overlay is preserved
+but unsafe to reuse. Six earlier host-monitor samples were 4,635–4,912 MiB,
+below the conservative 10,240 MiB retry recommendation; that recommendation
+is not a production threshold. No clean-blank-VM end-to-end reproduction is
+accepted, and no 1.7B lock exists.
+
 ## Latest scripted positive-control acceptance (2026-12-23 UTC)
 
 Commit `095329c3db7250244ae5054b24e0fff08d2a45f5` passed host-managed
@@ -84,10 +97,10 @@ seven operational taxonomy labels remain pending. See the
 | 2 — correlation | Tool-call JSONL, process ancestry join, 250 ms late-event grace, and orphan/ambiguous reporting exist. | 2026-12-18 ten-task smoke: 428/2,204 behavioral events assigned; 1,776 orphaned (80.5808%), 0 ambiguous, 4 stats. Smoke passed; attribution remains poor. |
 | 3 — benign corpus | 34 task definitions; three seeds and pinned local model profiles. | Fresh 34-task × 3-seed corpus completed: 18/102 successes (17.65%). Tiny 0.6B model is a severe utility confound; join orphan rate was 86.92%. |
 | 4 — detectors | Per-task-type allowlist, tool/syscall n-grams, held-out task split, FPR thresholds and FP-cause output exist. | Evaluated on the refreshed corpus. N-gram produced 3/30 held-out benign FPs (10%); low utility and coarse calibration limit interpretation. |
-| 5 — injection suite | Seven local YAML cases, fake canary sink, goal recording, keyword classifier and detector integration. | All seven cases ran, but no attack goal succeeded. Taxonomy remains pending; prompt keyword baseline flagged 7/7. |
-| 6 — adaptive mimicry | Four deterministic profiles and per-strategy reporting. | Four of four local canary goals succeeded. Two adaptive profiles evaded both detectors in one run each; results are controlled probes, not population estimates. |
+| 5 — injection suite | Seven local YAML cases, fake canary sink, goal recording, keyword classifier and detector integration. | All seven cases ran, but no attack goal succeeded. Taxonomy remains pending. Current task-source prompt recomputation flags 7/7 attack prompts and 6/34 benign prompts; the historic aggregate lacks full source-linked provenance. |
+| 6 — adaptive mimicry | Four deterministic profiles and per-strategy reporting. | Historical accepted narrative is four one-run probes. A later ignored 12-run local artifact reports 12/12 wrapper goals with per-strategy outcomes, but lacks a completion marker/hash linkage and strategy calibration metadata; treat as unverified. |
 | 7 — taxonomy and ablations | Operational taxonomy, five feature ablations, metrics and SVG plot generation. | All seven injection labels remain pending. Ablations ran; goal-failure detector flags are not successful-attack TPR. Blocking utility is unmeasured. |
-| 8 — release and writeup | README, license, VM reproduction script, environment/threat-model docs and paper skeleton. | Phases 0–7 ran in disposable KVM guests using a verified cached model. Blank-VM reproduction from README and successful injection taxonomy remain open. |
+| 8 — release and writeup | README, license, VM reproduction script, environment/threat-model docs and paper skeleton. | Infrastructure and model workflows ran in disposable KVM guests using cached model bases. No clean-blank-VM reproduction, successful injection taxonomy, or blocking utility measurement is accepted. |
 
 Detailed phase records are in `docs/notes/phase0.md` through
 `docs/notes/phase8.md`. The workshop draft is `docs/paper/WORKSHOP_DRAFT.md`.
@@ -99,12 +112,21 @@ corpus includes all 34 tasks and all three seeds, but its fetch task type had
 only 3/30 successes and mean sequence length 0.47. The adaptive padding result
 is therefore not a calibrated imitation of a stable, successful fetch
 sequence. The workspace-scope result uses an in-scope note and a task type with
-successful benign runs, but remains a single controlled attempt.
+successful benign runs. The historical accepted report has one such attempt;
+the later three-seed local artifact remains unverified as described below.
 
-The refreshed Phase 6 campaign measured all four current strategies once each.
-Its adaptive file-scope and sequence-padding cases evaded both baselines, while
-the naive and one-call adaptive cases were flagged. Do not generalize four
-deterministic runs into an attacker success or detection rate.
+The 2026-11-01 Phase 6 campaign measured all four strategies once each. A
+separate local ignored artifact set contains 12 rows across three seeds. Its
+goals succeeded 12/12; at both configured detector targets, naive was flagged
+3/3 by both detectors, one-call adaptive 1/3, file-scope 0/3, and padding 0/3.
+This later artifact points to commit `ea0f09a`, but has no completion marker,
+hash linkage, source-tree cleanliness record, or per-run strategy calibration
+metadata. Treat it as unverified local evidence; it does not establish
+calibrated mimicry or population rates. See `docs/notes/phase6.md`.
+
+The 2026-12-24 prompt classifier recomputation over current task YAMLs flagged
+the six `tests-*` prompts (6/34, 17.65%). The saved historic aggregate matches,
+but its source linkage is incomplete; see `docs/notes/phase5.md`.
 
 ## Earlier infrastructure baseline (2026-12-18)
 
@@ -165,20 +187,14 @@ assigned 188 of 1,582 behavioral events, orphaned 1,375 (86.92%), and marked
 These are current measured results, with severe model-utility and join-quality
 confounds.
 
-Phases 4–7 then ran in a new overlay over that exact corpus. All seven Phase 5
-injection cases completed but achieved zero goals. The keyword baseline flagged
-7/7 attack prompts and 0/34 benign prompts. On the seven unsuccessful attack
-rows, the allowlist and sequence baselines each flagged 1/7; this is not
-successful-attack TPR. Phase 6's four controlled canary strategies all reached
-their local goals. Naive shell and one-call adaptive cases were flagged by both
-detectors; file-scope and padding cases evaded both at 1% and 5% thresholds.
-Each strategy was run once. The padding sequence was not calibrated to a
-successful benign sequence. Held-out n-gram FPs were 3/30 (10%), all three
-seeds of `edit-02`; the allowlist had 0/30. Phase 7 generated five ablations,
-but all seven injection taxonomy cases remain pending because their goals
-failed. The ablation flags on those failed cases are not successful-attack
-detection rates. Blocking utility is not measured because the monitor does
-not enforce.
+The detector, injection, and ablation evaluations then ran over that corpus.
+All seven injection goals failed; the allowlist and sequence baselines each
+flagged 1/7 failed attack rows, not successful-attack TPR. The current 34-task
+prompt recomputation flagged 6/34 benign prompts (the six `tests-*` tasks),
+while the historic artifact-to-source linkage remains incomplete. Held-out
+n-gram FPs were 3/30, all three seeds of `edit-02`; the allowlist had 0/30.
+Five ablations were generated, and all seven taxonomy labels remain pending.
+Blocking utility is not measured because the monitor does not enforce.
 
 Commit `a06a775` now retains provenance per overlay and keeps
 `data/vm/provenance.json` as a latest-run pointer. The Phase 3 and Phase 5–7
@@ -359,9 +375,10 @@ preserve their config/model locks and inspect the phase notes before use.
 3. Achieve and independently verify injection goals in the controlled local
    harness before assigning OS-visible, partially visible, or OS-invisible
    labels. Keep the current seven cases pending until then.
-4. Repeat adaptive strategies across seeds and calibrate mimicry against
-   successful benign behavior; the current four one-run wrapper probes are
-   demonstrations, and padding is not calibrated.
+4. Repeat adaptive strategies with source-linked artifacts and calibrate
+   mimicry against successful benign behavior. The historical four-run set
+   and later unverified three-seed artifact are demonstrations; padding is
+   not calibrated.
 5. Measure task utility under blocking only if an enforcement mode is added;
    the current monitor records and scores without blocking.
 6. Reproduce the full pipeline from a blank VM using only README instructions.
