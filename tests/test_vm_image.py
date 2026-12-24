@@ -2182,19 +2182,47 @@ class ImageVerificationTests(unittest.TestCase):
     def test_phase7_false_positive_rows_require_scored_calibrated_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)
 
-        def add_false_positive(files, artifact, identity_field, identity):
+        def add_false_positive(files, artifact, identity_field, identity,
+                               thresholds=None, score=0.8):
+            thresholds = thresholds or {'0.01': 0.75, '0.05': 0.75}
             rows = [{'run_id': 'benign-run-3', 'task_id': 'benign-3',
-                     identity_field: identity, 'target_false_positive_rate': 0.01,
-                     'score': 0.8, 'threshold': 0.75}]
+                     identity_field: identity, 'target_false_positive_rate': float(target),
+                     'score': score, 'threshold': threshold}
+                    for target, threshold in thresholds.items() if score > threshold]
             files[artifact] = ''.join(json.dumps(row) + '\n' for row in rows)
             report_name = ('phase7-detector-results.json' if identity_field == 'detector'
                            else 'phase7-ablation-results.json')
             group_name = 'detectors' if identity_field == 'detector' else 'ablations'
             report = json.loads(files[report_name])
-            summary = report[group_name][identity]['targets']['0.01']
-            summary['test_benign_false_positives'] = 1
-            summary['test_benign_false_positive_rate'] = 1.0
+            benign_samples = report[group_name][identity]['test_benign_samples']
+            for target, threshold in thresholds.items():
+                summary = report[group_name][identity]['targets'][target]
+                count = int(score > threshold)
+                summary['threshold'] = threshold
+                summary['test_benign_false_positives'] = count
+                summary['test_benign_false_positive_rate'] = count / benign_samples
             files[report_name] = json.dumps(report)
+
+        def add_second_benign_test_task(files):
+            detector_report = json.loads(files['phase7-detector-results.json'])
+            detector_report['split_run_counts']['test'] = 2
+            detector_report['task_ids']['test'].append('benign-4')
+            for block in detector_report['detectors'].values():
+                block['test_benign_samples'] = 2
+                for summary in block['targets'].values():
+                    summary['test_benign_samples'] = 2
+                    summary['test_benign_false_positive_rate'] = (
+                        summary['test_benign_false_positives'] / 2)
+            files['phase7-detector-results.json'] = json.dumps(detector_report)
+            ablation_report = json.loads(files['phase7-ablation-results.json'])
+            ablation_report['split_task_ids']['test'].append('benign-4')
+            for block in ablation_report['ablations'].values():
+                block['test_benign_samples'] = 2
+                for summary in block['targets'].values():
+                    summary['test_benign_samples'] = 2
+                    summary['test_benign_false_positive_rate'] = (
+                        summary['test_benign_false_positives'] / 2)
+            files['phase7-ablation-results.json'] = json.dumps(ablation_report)
 
         targets = [
             ('phase5-false-positives.jsonl', 'detector', 'per_task_type_allowlist',
@@ -2202,6 +2230,12 @@ class ImageVerificationTests(unittest.TestCase):
             ('phase7-ablation-false-positives.jsonl', 'ablation', 'files',
              'phase7-ablation-results.json'),
         ]
+
+        def mutate_rows(files, artifact, change):
+            rows = [json.loads(line) for line in files[artifact].splitlines() if line.strip()]
+            change(rows)
+            files[artifact] = ''.join(json.dumps(row) + '\n' for row in rows)
+
         for artifact, identity_field, identity, _ in targets:
             files = self.phase7_bundle_files(required)
             add_false_positive(files, artifact, identity_field, identity)
@@ -2209,6 +2243,64 @@ class ImageVerificationTests(unittest.TestCase):
             errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
             self.assertEqual(errors, [])
             self.assertEqual(result['status'], 0)
+
+        # Identical cutoffs qualify at both targets. With distinct cutoffs,
+        # equality at the lower-FPR cutoff leaves only the higher target present.
+        for artifact, identity_field, identity, _ in targets:
+            files = self.phase7_bundle_files(required)
+            add_false_positive(files, artifact, identity_field, identity,
+                              {'0.01': 0.8, '0.05': 0.75})
+            verdict_file = ('phase5-attack-verdicts.jsonl' if identity_field == 'detector'
+                            else 'phase7-ablation-attack-verdicts.jsonl')
+            mutate_rows(files, verdict_file, lambda rows: [
+                row.update({'threshold': 0.8, 'detected': row['score'] > 0.8})
+                for row in rows
+                if row[identity_field] == identity and
+                row['target_false_positive_rate'] == 0.01
+            ])
+            if identity_field == 'detector':
+                attack_rows = [json.loads(line) for line in
+                               files[verdict_file].splitlines() if line.strip()]
+                report = json.loads(files['phase7-taxonomy-results.json'])
+                for case in report['cases']:
+                    case['detector_verdicts'] = [row for row in attack_rows
+                                                 if row['run_id'] == case['run_id']]
+                files['phase7-taxonomy-results.json'] = json.dumps(report)
+            result = {'status': 0, 'files': files}
+            self.assertEqual(vm.validate_guest_completion(
+                result, required, error_stream=io.StringIO()), [])
+
+        for artifact, identity_field, identity, report_name in targets:
+            for label, expected_message, mutate in (
+                ('missing qualifying target', 'target set does not match', lambda rows: rows.pop()),
+                ('inconsistent score', 'inconsistent score', lambda rows: rows[1].update({'score': 0.81})),
+                ('inconsistent task id', 'inconsistent task_id', lambda rows: rows[1].update({'task_id': 'benign-4'})),
+            ):
+                with self.subTest(artifact=artifact, case=label):
+                    files = self.phase7_bundle_files(required)
+                    if label == 'inconsistent task id':
+                        add_second_benign_test_task(files)
+                    add_false_positive(files, artifact, identity_field, identity)
+                    mutate_rows(files, artifact, mutate)
+                    if label == 'missing qualifying target':
+                        report = json.loads(files[report_name])
+                        group_name = 'detectors' if identity_field == 'detector' else 'ablations'
+                        summary = report[group_name][identity]['targets']['0.05']
+                        summary['test_benign_false_positives'] = 0
+                        summary['test_benign_false_positive_rate'] = 0.0
+                        files[report_name] = json.dumps(report)
+                    result = {'status': 0, 'files': files}
+                    errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                    self.assertTrue(any(expected_message in error for error in errors), errors)
+                    self.assertEqual(result['status'], 1)
+                    with tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        vm.write_guest_artifacts(
+                            root, {**result['files'], 'status': result['status']},
+                            required_artifacts=required)
+                        self.assertFalse((root / 'COMPLETE.json').exists())
+                        self.assertEqual((root / 'phase7-eval.log').read_text(),
+                                         'phase 7 evaluation completed\n')
 
         def mutate_row(files, artifact, change):
             rows = [json.loads(line) for line in files[artifact].splitlines() if line.strip()]

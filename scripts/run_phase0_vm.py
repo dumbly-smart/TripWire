@@ -1321,6 +1321,9 @@ def validate_phase7_evaluation_bundle(files):
     def check_false_positives(name, rows, identity_field, identities, test_task_ids):
         counts = {}
         seen = set()
+        by_run_identity = {}
+        summary_map = detectors if identity_field == 'detector' else (
+            ablation_report.get('ablations') if isinstance(ablation_report, dict) else None)
         for index, row in enumerate(rows, 1):
             run_id, task_id, identity = row.get('run_id'), row.get('task_id'), row.get(identity_field)
             target = row.get('target_false_positive_rate')
@@ -1343,20 +1346,46 @@ def validate_phase7_evaluation_bundle(files):
             if valid_score and valid_threshold:
                 if score <= threshold:
                     errors.append(f'{name} row {index} score is not above threshold')
-                summary_map = detectors if identity_field == 'detector' else (
-                    ablation_report.get('ablations') if isinstance(ablation_report, dict) else None)
                 summary_block = summary_map.get(identity) if isinstance(summary_map, dict) else None
                 target_summaries = summary_block.get('targets') if isinstance(summary_block, dict) else None
                 target_summary = target_summaries.get(str(target)) if isinstance(target_summaries, dict) else None
                 calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
                 if not finite_number(calibrated) or threshold != calibrated:
                     errors.append(f'{name} row {index} threshold does not match calibrated summary')
+            group_key = (run_id, identity)
+            group = by_run_identity.setdefault(group_key, {
+                'task_id': task_id, 'score': score if valid_score else None,
+                'has_score': valid_score, 'targets': set(),
+            })
+            if group['task_id'] != task_id:
+                errors.append(f'{name} rows for {run_id}/{identity} have inconsistent task_id')
+            if valid_score:
+                if group['has_score'] and group['score'] != score:
+                    errors.append(f'{name} rows for {run_id}/{identity} have inconsistent score')
+                elif not group['has_score']:
+                    group['score'] = score
+                    group['has_score'] = True
+            group['targets'].add(str(target))
             key = (run_id, identity, str(target))
             if key in seen:
                 errors.append(f'{name} has duplicate false-positive row for {run_id}/{identity}/{target}')
             seen.add(key)
             group = (identity, str(target))
             counts[group] = counts.get(group, 0) + 1
+        for (run_id, identity), group in by_run_identity.items():
+            if not group['has_score']:
+                continue
+            summary_block = summary_map.get(identity) if isinstance(summary_map, dict) else None
+            target_summaries = summary_block.get('targets') if isinstance(summary_block, dict) else None
+            qualifying = set()
+            for target_key in target_keys:
+                target_summary = target_summaries.get(target_key) if isinstance(target_summaries, dict) else None
+                calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+                if finite_number(calibrated) and group['score'] > calibrated:
+                    qualifying.add(target_key)
+            if group['targets'] != qualifying:
+                errors.append(
+                    f'{name} rows for {run_id}/{identity} target set does not match score and calibrated cutoffs')
         return counts
 
     test_task_ids = (set(detector_task_ids['test']) if isinstance(detector_task_ids, dict) and
