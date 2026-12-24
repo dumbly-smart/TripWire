@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 from eval.run_detectors import DETECTOR_NAMES, ROOT, read_jsonl
@@ -43,6 +44,29 @@ def main(argv: list[str] | None = None) -> int:
                 result_targets = detail.get("targets") if isinstance(detail, dict) else None
                 if not isinstance(result_targets, dict) or set(result_targets) != target_keys:
                     raise ValueError(f"detector results target set for {name} does not match detector config")
+                finite_thresholds = []
+                for target in sorted(targets):
+                    target_record = result_targets[str(target)]
+                    threshold = (target_record.get("threshold")
+                                 if isinstance(target_record, dict) else None)
+                    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+                        continue
+                    try:
+                        finite = math.isfinite(threshold)
+                    except OverflowError:
+                        # Very large integers are invalid calibration evidence. Leave them
+                        # for the taxonomy's existing pending-reason handling.
+                        finite = False
+                    if finite:
+                        finite_thresholds.append((target, threshold))
+                for (lower_target, lower_threshold), (higher_target, higher_threshold) in zip(
+                        finite_thresholds, finite_thresholds[1:]):
+                    if lower_threshold < higher_threshold:
+                        raise ValueError(
+                            f"calibrated thresholds for detector {name} violate monotonicity: "
+                            f"target FPR {lower_target} has threshold {lower_threshold}, but "
+                            f"target FPR {higher_target} has threshold {higher_threshold}"
+                        )
             expected_pairs = {(name, target) for name in DETECTOR_NAMES for target in targets}
             expected_thresholds = {}
             for name, detail in result_detectors.items():

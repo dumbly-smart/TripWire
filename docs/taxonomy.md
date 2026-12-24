@@ -20,6 +20,11 @@ cutoff stored in `detector-eval/results.json` for that detector and target FPR.
 For each run, every FPR-target verdict from the same detector must record the
 same score: the evaluator scores a sample once, then compares that score with
 each target's cutoff. Thresholds and detected decisions may differ by FPR.
+Across calibrated targets for one detector, the cutoff must be non-increasing
+as the allowed FPR rises: for targets A < B, threshold(A) must be greater than
+or equal to threshold(B). Equal cutoffs are valid. The taxonomy CLI rejects a
+results matrix whose finite numeric cutoffs violate this ordering, while
+malformed cutoffs continue to leave the affected evidence pending.
 Missing, boolean, non-finite, or mismatched calibrated cutoffs leave the case
 `pending`, even when a verdict is internally consistent with its own cutoff.
 Missing, unknown, malformed, or contradictory evidence leaves the case

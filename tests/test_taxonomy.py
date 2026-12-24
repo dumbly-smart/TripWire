@@ -290,6 +290,39 @@ class TaxonomyClassificationTests(unittest.TestCase):
             case = json.loads(output.read_text())["cases"][0]
             self.assertEqual(case["measured_class"], "OS-invisible")
 
+    def test_cli_rejects_non_monotone_calibrated_thresholds_in_numeric_target_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack = root / "attack"
+            detector = attack / "detector-eval"
+            detector.mkdir(parents=True)
+            # Deliberately reverse config order: numeric target order still governs
+            # the calibration invariant (threshold must not rise as FPR rises).
+            config = {"target_false_positive_rates": [0.05, 0.01]}
+            config_path = root / "detectors.json"
+            config_path.write_text(json.dumps(config))
+            names = ("per_task_type_allowlist", "tool_syscall_ngram")
+            results = {"config": config, "detectors": {
+                name: {"targets": {
+                    "0.05": {"threshold": 0.7},
+                    "0.01": {"threshold": 0.5},
+                }} for name in names
+            }}
+            (detector / "results.json").write_text(json.dumps(results))
+            output = root / "taxonomy.json"
+            error = StringIO()
+            with redirect_stderr(error), self.assertRaises(SystemExit) as raised:
+                run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-config", str(config_path),
+                    "--output", str(output),
+                ])
+            self.assertEqual(raised.exception.code, 1)
+            message = error.getvalue()
+            self.assertIn(names[0], message)
+            self.assertIn("target FPR 0.01 has threshold 0.5", message)
+            self.assertIn("target FPR 0.05 has threshold 0.7", message)
+            self.assertFalse(output.exists())
+
     def test_cli_requires_one_score_per_detector_across_fpr_targets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -302,8 +335,8 @@ class TaxonomyClassificationTests(unittest.TestCase):
             config_path = root / "detectors.json"
             config_path.write_text(json.dumps(config))
             cutoff_values = {
-                (names[0], 0.01): 0.3, (names[0], 0.05): 0.5,
-                (names[1], 0.01): 0.5, (names[1], 0.05): 0.7,
+                (names[0], 0.01): 0.5, (names[0], 0.05): 0.3,
+                (names[1], 0.01): 0.7, (names[1], 0.05): 0.5,
             }
             results = {"config": config, "detectors": {
                 name: {"targets": {str(target): {"threshold": cutoff_values[(name, target)]}
@@ -361,7 +394,7 @@ class TaxonomyClassificationTests(unittest.TestCase):
             self.assertEqual(case["measured_class"], "partially visible")
             d1_decisions = [row["detected"] for row in case["detector_verdicts"]
                             if row["detector"] == names[0]]
-            self.assertEqual(d1_decisions, [True, False])
+            self.assertEqual(d1_decisions, [False, True])
 
     def test_no_joined_events_cannot_claim_invisibility(self):
         result = classify_observation("OS-invisible", True, [], [{"detected": False}])
