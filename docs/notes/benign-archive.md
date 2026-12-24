@@ -28,5 +28,8 @@ python3 -m eval.validate_benign_archive \
 
 It exits nonzero and names the missing or inconsistent file when the bundle
 cannot be validated. It does not delete or rewrite the raw traces. The
-historical corpus noted in the earlier audit is not present in the current
-checkout, so this validator has not been run against those original inputs.
+historical corpus has partial artifacts in `data/vm/phase3-corpus-eval` and
+`data/vm/phase3-resummarized`, but the complete original archive is unavailable.
+In particular, the raw `calls.jsonl` and `events.jsonl` inputs needed to
+recompute and verify its joins are missing, so this validator has not been run
+against that historical bundle.
