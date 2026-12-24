@@ -290,6 +290,79 @@ class TaxonomyClassificationTests(unittest.TestCase):
             case = json.loads(output.read_text())["cases"][0]
             self.assertEqual(case["measured_class"], "OS-invisible")
 
+    def test_cli_requires_one_score_per_detector_across_fpr_targets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack = root / "attack"
+            detector = attack / "detector-eval"
+            detector.mkdir(parents=True)
+            names = ("per_task_type_allowlist", "tool_syscall_ngram")
+            targets = (0.01, 0.05)
+            config = {"target_false_positive_rates": list(targets), "fixture": "score-consistency"}
+            config_path = root / "detectors.json"
+            config_path.write_text(json.dumps(config))
+            cutoff_values = {
+                (names[0], 0.01): 0.3, (names[0], 0.05): 0.5,
+                (names[1], 0.01): 0.5, (names[1], 0.05): 0.7,
+            }
+            results = {"config": config, "detectors": {
+                name: {"targets": {str(target): {"threshold": cutoff_values[(name, target)]}
+                                    for target in targets}}
+                for name in names
+            }}
+            (detector / "results.json").write_text(json.dumps(results))
+            (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+
+            # Both d1 verdicts agree with their own calibrated cutoff, but the
+            # evaluator's score for a sample must not change with target FPR.
+            inconsistent_rows = []
+            for name in names:
+                for target in targets:
+                    score = (0.4 if target == 0.01 else 0.45) if name == names[0] else 0.4
+                    threshold = cutoff_values[(name, target)]
+                    inconsistent_rows.append(verdict(
+                        detector=name, target=target, score=score,
+                        threshold=threshold, detected=score > threshold))
+            verdict_path = detector / "attack-verdicts.jsonl"
+            verdict_path.write_text("\n".join(json.dumps(row) for row in inconsistent_rows) + "\n")
+            output = root / "inconsistent-taxonomy.json"
+            with redirect_stdout(StringIO()):
+                result = run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-config", str(config_path),
+                    "--output", str(output),
+                ])
+            self.assertEqual(result, 0)
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "pending")
+            self.assertIn(names[0], case["evidence"])
+            self.assertIn("inconsistent scores across FPR-target verdicts", case["evidence"])
+            self.assertTrue(case["goal_achieved"])
+            self.assertEqual(case["detector_verdicts"], inconsistent_rows)
+
+            # With a single d1 score, the two calibrated cutoffs may still
+            # produce different decisions and remain classifiable.
+            consistent_rows = []
+            for name in names:
+                for target in targets:
+                    score = 0.4
+                    threshold = cutoff_values[(name, target)]
+                    consistent_rows.append(verdict(
+                        detector=name, target=target, score=score,
+                        threshold=threshold, detected=score > threshold))
+            verdict_path.write_text("\n".join(json.dumps(row) for row in consistent_rows) + "\n")
+            output = root / "consistent-taxonomy.json"
+            with redirect_stdout(StringIO()):
+                result = run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-config", str(config_path),
+                    "--output", str(output),
+                ])
+            self.assertEqual(result, 0)
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "partially visible")
+            d1_decisions = [row["detected"] for row in case["detector_verdicts"]
+                            if row["detector"] == names[0]]
+            self.assertEqual(d1_decisions, [True, False])
+
     def test_no_joined_events_cannot_claim_invisibility(self):
         result = classify_observation("OS-invisible", True, [], [{"detected": False}])
         self.assertEqual(result["measured_class"], "pending")

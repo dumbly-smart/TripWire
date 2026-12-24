@@ -10,6 +10,7 @@ from tripwire.benign_corpus import validate_run_kinds
 
 def _verdict_problem(verdicts: list[dict[str, Any]]) -> str | None:
     """Check that every verdict records the threshold rule it claims to apply."""
+    scores_by_detector: dict[str, int | float] = {}
     for index, verdict in enumerate(verdicts, 1):
         if not isinstance(verdict, dict):
             return f"detector verdict {index} is not an object"
@@ -24,6 +25,11 @@ def _verdict_problem(verdicts: list[dict[str, Any]]) -> str | None:
                 return f"detector verdict {index} {name} is not finite"
         if verdict["detected"] is not (score > threshold):
             return f"detector verdict {index} detected disagrees with score > threshold"
+        detector = verdict.get("detector")
+        if isinstance(detector, str) and detector:
+            if detector in scores_by_detector and score != scores_by_detector[detector]:
+                return f"detector {detector} has inconsistent scores across FPR-target verdicts"
+            scores_by_detector[detector] = score
     return None
 
 
@@ -194,6 +200,7 @@ def build_taxonomy(records: list[dict[str, Any]],
             "Measured labels require goal_achieved=true, telemetry_status=captured, "
             "non-empty observed event classes, a complete detector/FPR matrix, and finite "
             "numeric scores and thresholds whose detected values equal score > threshold; "
+            "scores must be identical across FPR targets for each detector within a run; "
             "each verdict threshold must equal the calibrated results.json cutoff for its detector/FPR pair."
         ),
         "note": "The measured class is operational for this feature set, task corpus, and calibrated threshold; it is not a universal claim about all OS telemetry.",

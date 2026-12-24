@@ -17,6 +17,9 @@ numeric scores and thresholds. Each verdict's `detected` value must agree with
 the evaluator's strict `score > threshold` rule; a score equal to its threshold
 is unflagged. The verdict threshold must also exactly match the calibrated
 cutoff stored in `detector-eval/results.json` for that detector and target FPR.
+For each run, every FPR-target verdict from the same detector must record the
+same score: the evaluator scores a sample once, then compares that score with
+each target's cutoff. Thresholds and detected decisions may differ by FPR.
 Missing, boolean, non-finite, or mismatched calibrated cutoffs leave the case
 `pending`, even when a verdict is internally consistent with its own cutoff.
 Missing, unknown, malformed, or contradictory evidence leaves the case
