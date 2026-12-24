@@ -11,7 +11,8 @@ from typing import Any
 from detectors.allowlist import score as score_allowlist, train as train_allowlist
 from detectors.dataset import split_by_task
 from detectors.features import group_run_samples
-from detectors.metrics import goal_conditioned_metrics, threshold_at_fpr
+from detectors.metrics import (goal_conditioned_metrics, threshold_at_fpr,
+                               validate_target_false_positive_rates)
 from detectors.ngram import fit as fit_ngrams, score as score_ngrams
 from tripwire.benign_corpus import validate_run_kinds
 
@@ -40,6 +41,7 @@ def evaluate(samples: list[dict[str, Any]], config: dict[str, Any]
              ) -> tuple[dict[str, Any], list[dict[str, Any]],
                         list[dict[str, Any]], list[dict[str, Any]]]:
     """Fit on train tasks, calibrate on calibration tasks, evaluate held-out tasks."""
+    targets = validate_target_false_positive_rates(config.get("target_false_positive_rates"))
     attack_samples = [sample for sample in samples if sample.get("is_attack") is True]
     benign_samples = [sample for sample in samples if sample.get("is_attack") is not True]
     split = split_by_task(
@@ -103,7 +105,7 @@ def evaluate(samples: list[dict[str, Any]], config: dict[str, Any]
                             "test_benign_samples": sum(not row["is_attack"] for row in test),
                             "test_attack_samples": sum(row["is_attack"] for row in test),
                             "targets": {}}
-        for target_fpr in config["target_false_positive_rates"]:
+        for target_fpr in targets:
             threshold = threshold_at_fpr([row["score"] for row in calibration], target_fpr)
             metrics = goal_conditioned_metrics(test, threshold)
             metrics["target_false_positive_rate"] = target_fpr
@@ -129,10 +131,17 @@ def evaluate(samples: list[dict[str, Any]], config: dict[str, Any]
                         "cause": row["causes"],
                     })
         summary["detectors"][detector] = detector_summary
+    expected_verdicts = len(attack_samples) * len(score_functions) * len(targets)
+    verdict_keys = {
+        (row["run_id"], row["detector"], row["target_false_positive_rate"])
+        for row in attack_verdicts
+    }
+    if len(attack_verdicts) != expected_verdicts or len(verdict_keys) != expected_verdicts:
+        raise ValueError("attack verdict matrix does not contain exactly one row per run/detector/target")
     summary["note"] = (
         "Thresholds use benign calibration tasks; metrics use task-held-out test runs. "
         "Successful-goal TPR is null until successful labeled injections are included. "
-        "Attempt flag rates include all attack attempts; failed-goal flags are reported separately. "
+        "Attempt flag rates include all attack attempts; failed- and unknown-goal flags are reported separately. "
         "Small calibration sets may "
         "not resolve 1% or 5% FPR; report their sample counts and measured test FPR. "
         "Attack samples, when provided, are always held out and never train or calibrate."
@@ -143,6 +152,8 @@ def evaluate(samples: list[dict[str, Any]], config: dict[str, Any]
 def run(corpus_dir: Path, output_dir: Path, config_path: Path,
         attack_dir: Path | None = None) -> dict[str, Any]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["target_false_positive_rates"] = validate_target_false_positive_rates(
+        config.get("target_false_positive_rates"))
     runs = read_jsonl(corpus_dir / "runs.jsonl")
     calls = read_jsonl(corpus_dir / "joined.jsonl")
     manifest_path = corpus_dir / "manifest.json"

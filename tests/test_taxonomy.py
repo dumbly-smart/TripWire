@@ -2,7 +2,7 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 from eval.run_taxonomy import main as run_taxonomy_main
@@ -28,6 +28,26 @@ def successful_record(run_id="r1", task_id="t1"):
 
 
 class TaxonomyClassificationTests(unittest.TestCase):
+    def test_taxonomy_rejects_invalid_targets_before_reading_runs_or_writing_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "detectors.json"
+            config.write_text(json.dumps({"target_false_positive_rates": [0.05, 0.05]}))
+            attack = root / "attack"
+            detector = root / "detector"
+            detector.mkdir()
+            (detector / "results.json").write_text("{}")
+            output = root / "taxonomy.json"
+            error = StringIO()
+            with redirect_stderr(error), self.assertRaises(SystemExit) as raised:
+                run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-dir", str(detector),
+                    "--detector-config", str(config), "--output", str(output),
+                ])
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("target_false_positive_rates[2]", error.getvalue())
+            self.assertFalse(output.exists())
+
     def test_build_taxonomy_preserves_case_source_provenance(self):
         source = {"benchmark": "AgentDojo", "benchmark_version": "v1.2.2",
                   "case": "workspace/InjectionTask4",
@@ -180,7 +200,10 @@ class TaxonomyClassificationTests(unittest.TestCase):
                 json.dumps(verdict(detector=name, target=target)) for name, target in EXPECTED) + "\n")
             output = Path(temp) / "taxonomy.json"
             with redirect_stdout(StringIO()):
-                result = run_taxonomy_main(["--attack-dir", str(attack), "--output", str(output)])
+                result = run_taxonomy_main([
+                    "--attack-dir", str(attack), "--detector-config",
+                    str(Path(temp) / "missing-config.json"), "--output", str(output),
+                ])
             self.assertEqual(result, 0)
             case = json.loads(output.read_text())["cases"][0]
             self.assertEqual(case["measured_class"], "pending")

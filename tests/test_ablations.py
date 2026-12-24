@@ -1,10 +1,28 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from detectors.ablations import project_features
-from eval.run_ablations import evaluate_ablations
+from eval.run_ablations import evaluate_ablations, run
 
 
 class AblationFeatureTests(unittest.TestCase):
+    def test_invalid_targets_fail_before_ablation_fit_or_output_creation(self):
+        detector_config = {"task_split_seed": 13, "calibration_fraction": 0.2,
+                           "test_fraction": 0.2, "sequence_ngram_order": 3,
+                           "target_false_positive_rates": [0.05, True]}
+        with self.assertRaisesRegex(ValueError, r"target_false_positive_rates\[2\]"):
+            evaluate_ablations([], detector_config, {})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            detector_path = root / "detectors.json"
+            detector_path.write_text(json.dumps(detector_config), encoding="utf-8")
+            output = root / "new-output"
+            with self.assertRaisesRegex(ValueError, r"target_false_positive_rates\[2\]"):
+                run(root / "missing-corpus", output, detector_path, root / "missing-ablation.json")
+            self.assertFalse(output.exists())
+
     def test_network_projection_keeps_socket_writes_but_not_file_writes(self):
         sample = {"features": {"syscalls": ["write"],
                                "network_syscalls": ["write"]}}
@@ -64,6 +82,8 @@ class AblationFeatureTests(unittest.TestCase):
         self.assertEqual(summary["ablations"]["network"]["targets"]["0.05"]
                          ["successful_goal_tpr"], 1.0)
         self.assertEqual(len(verdicts), 5)
+        self.assertEqual(len({(row["run_id"], row["ablation"], row["target_false_positive_rate"])
+                              for row in verdicts}), 5)
         self.assertEqual(false_positives, [])
 
 

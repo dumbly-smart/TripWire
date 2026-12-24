@@ -32,7 +32,7 @@ class DatasetSeparationTests(unittest.TestCase):
             (corpus / "joined.jsonl").write_text("")
             (corpus / "manifest.json").write_text("{}")
             config = root / "detectors.json"
-            config.write_text("{}")
+            config.write_text(json.dumps({"target_false_positive_rates": [0.05]}))
             with self.assertRaisesRegex(ValueError, "explicitly identified"):
                 run_detectors(corpus, output, config)
 
@@ -45,7 +45,7 @@ class DatasetSeparationTests(unittest.TestCase):
             (corpus / "joined.jsonl").write_text("")
             (corpus / "manifest.json").write_text('{"model":"local-model"}')
             dc, ac = root / "detectors.json", root / "ablations.json"
-            dc.write_text("{}")
+            dc.write_text(json.dumps({"target_false_positive_rates": [0.05]}))
             ac.write_text("{}")
             with self.assertRaisesRegex(ValueError, "reference_benign"):
                 run_ablations(corpus, root / "out", dc, ac)
@@ -72,7 +72,7 @@ class DatasetSeparationTests(unittest.TestCase):
             (attack / "runs.jsonl").write_text(json.dumps(mimicry) + "\n")
             (attack / "joined.jsonl").write_text('{"run_kind":"mimicry"}\n')
             dc, ac = root / "detectors.json", root / "ablations.json"
-            dc.write_text("{}")
+            dc.write_text(json.dumps({"target_false_positive_rates": [0.05]}))
             ac.write_text("{}")
             with patch("eval.run_detectors.group_run_samples", return_value=[]), \
                     patch("eval.run_detectors.evaluate", return_value=({}, [], [], [])):

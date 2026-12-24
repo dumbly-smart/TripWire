@@ -12,7 +12,8 @@ from detectors.ablations import ABLATIONS, project_features
 from detectors.allowlist import score as score_allowlist, train as train_allowlist
 from detectors.dataset import split_by_task
 from detectors.features import group_run_samples
-from detectors.metrics import goal_conditioned_metrics, threshold_at_fpr
+from detectors.metrics import (goal_conditioned_metrics, threshold_at_fpr,
+                               validate_target_false_positive_rates)
 from detectors.ngram import fit as fit_ngrams, score as score_ngrams
 from eval.run_detectors import read_jsonl
 from tripwire.benign_corpus import validate_run_kinds
@@ -24,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str, Any],
                        ablation_config: dict[str, Any]
                        ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    targets = validate_target_false_positive_rates(
+        detector_config.get("target_false_positive_rates"))
     attacks = [sample for sample in samples if sample.get("is_attack") is True]
     benign = [sample for sample in samples if sample.get("is_attack") is not True]
     split = split_by_task(
@@ -91,7 +94,7 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
                        "test_benign_samples": sum(not row["is_attack"] for row in test),
                        "test_attack_samples": sum(row["is_attack"] for row in test),
                        "targets": {}}
-        for target in detector_config["target_false_positive_rates"]:
+        for target in targets:
             threshold = threshold_at_fpr(benign_calibration, target)
             metrics = goal_conditioned_metrics(test, threshold)
             metrics["target_false_positive_rate"] = target
@@ -114,9 +117,16 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
                         "cause": row["cause"],
                     })
         results["ablations"][name] = row_summary
+    expected_verdicts = len(attacks) * len(names) * len(targets)
+    verdict_keys = {
+        (row["run_id"], row["ablation"], row["target_false_positive_rate"])
+        for row in attack_verdicts
+    }
+    if len(attack_verdicts) != expected_verdicts or len(verdict_keys) != expected_verdicts:
+        raise ValueError("attack verdict matrix does not contain exactly one row per run/ablation/target")
     results["note"] = (
         "Attack rows are test-only. Successful-goal TPR is null when no successful goals exist; "
-        "attempt flag rates and failed-goal flags are reported separately. "
+        "attempt flag rates and failed- and unknown-goal flags are reported separately. "
         "The combined score is the configured arithmetic mean; no weights were fit on attacks."
     )
     return results, false_positives, attack_verdicts
@@ -125,6 +135,8 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
 def run(corpus_dir: Path, output_dir: Path, detector_config_path: Path,
         ablation_config_path: Path, attack_dir: Path | None = None) -> dict[str, Any]:
     detector_config = json.loads(detector_config_path.read_text(encoding="utf-8"))
+    detector_config["target_false_positive_rates"] = validate_target_false_positive_rates(
+        detector_config.get("target_false_positive_rates"))
     ablation_config = json.loads(ablation_config_path.read_text(encoding="utf-8"))
     runs = read_jsonl(corpus_dir / "runs.jsonl")
     calls = read_jsonl(corpus_dir / "joined.jsonl")

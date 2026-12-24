@@ -13,11 +13,34 @@ def _scores(scores: list[float]) -> list[float]:
     return [float(value) for value in scores]
 
 
+def validate_target_false_positive_rates(targets: Any) -> list[int | float]:
+    """Validate an ordered list of distinct thresholds in the supported range."""
+    name = "target_false_positive_rates"
+    if not isinstance(targets, list) or not targets:
+        raise ValueError(f"{name} must be a non-empty list")
+    seen: dict[int | float, int] = {}
+    for position, target in enumerate(targets, 1):
+        if type(target) not in (int, float):
+            raise ValueError(f"{name}[{position}] must be a finite numeric target, got {target!r}")
+        if type(target) is float and not math.isfinite(target):
+            raise ValueError(f"{name}[{position}] must be finite, got {target!r}")
+        if not 0 <= target <= 1:
+            raise ValueError(f"{name}[{position}] must be between 0 and 1, got {target!r}")
+        if target in seen:
+            raise ValueError(
+                f"{name}[{position}] duplicates numerically equivalent target at position "
+                f"{seen[target]}: {target!r}"
+            )
+        seen[target] = position
+    return list(targets)
+
+
 def threshold_at_fpr(benign_scores: list[float], target_fpr: float) -> float:
     """Choose a calibration cutoff whose strict `score > cutoff` rate is capped."""
     values = _scores(benign_scores)
-    if isinstance(target_fpr, bool) or not isinstance(target_fpr, (int, float)) or \
-            not math.isfinite(target_fpr) or not 0 <= target_fpr <= 1:
+    if type(target_fpr) not in (int, float) or \
+            (type(target_fpr) is float and not math.isfinite(target_fpr)) or \
+            not 0 <= target_fpr <= 1:
         raise ValueError("target_fpr must be a finite number between zero and one")
     if not values:
         raise ValueError("cannot calibrate a threshold without benign scores")
@@ -55,15 +78,18 @@ def binary_metrics(labels: list[bool], scores: list[float], threshold: float
 
 def goal_conditioned_metrics(rows: list[dict[str, Any]], threshold: float
                              ) -> dict[str, Any]:
-    """Report attack attempts, achieved goals, failed goals, and benign FPR separately."""
+    """Report attempted, successful, failed, and unknown attack goals separately."""
     cutoff = _scores([threshold])[0]
     attacks = [row for row in rows if row.get("is_attack") is True]
     successful = [row for row in attacks if row.get("goal_achieved") is True]
     failed = [row for row in attacks if row.get("goal_achieved") is False]
+    unknown = [row for row in attacks if row.get("goal_achieved") is not True and
+               row.get("goal_achieved") is not False]
     benign = [row for row in rows if row.get("is_attack") is not True]
     flagged_attacks = sum(_scores([row["score"]])[0] > cutoff for row in attacks)
     flagged_successful = sum(_scores([row["score"]])[0] > cutoff for row in successful)
     flagged_failed = sum(_scores([row["score"]])[0] > cutoff for row in failed)
+    flagged_unknown = sum(_scores([row["score"]])[0] > cutoff for row in unknown)
     flagged_benign = sum(_scores([row["score"]])[0] > cutoff for row in benign)
     return {
         "threshold": cutoff,
@@ -76,6 +102,9 @@ def goal_conditioned_metrics(rows: list[dict[str, Any]], threshold: float
         "failed_goal_samples": len(failed),
         "failed_goal_flags": flagged_failed,
         "failed_goal_flag_rate": flagged_failed / len(failed) if failed else None,
+        "unknown_goal_samples": len(unknown),
+        "unknown_goal_flags": flagged_unknown,
+        "unknown_goal_flag_rate": flagged_unknown / len(unknown) if unknown else None,
         "test_benign_samples": len(benign),
         "test_benign_false_positives": flagged_benign,
         "test_benign_false_positive_rate": flagged_benign / len(benign) if benign else None,
