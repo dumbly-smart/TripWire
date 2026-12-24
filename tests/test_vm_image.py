@@ -42,7 +42,9 @@ class ImageVerificationTests(unittest.TestCase):
         files['phase7-ablation-false-positives.jsonl'] = ''
         runs = [
             {'run_id': 'attack-1', 'task_id': 'task-1', 'goal_achieved': True,
-             'is_attack': True},
+             'is_attack': True, 'telemetry_status': 'captured',
+             'taxonomy_hypothesis': 'OS-visible',
+             'observed_event_classes': ['file_open']},
             {'run_id': 'attack-2', 'task_id': 'task-2', 'goal_achieved': False,
              'is_attack': True},
         ]
@@ -96,11 +98,15 @@ class ImageVerificationTests(unittest.TestCase):
                             for target in targets},
             } for name in ablations},
         })
+        phase5_verdicts = [
+            {'run_id': run['run_id'], 'task_id': run['task_id'],
+             'goal_achieved': run['goal_achieved'], 'detector': detector,
+             'target_false_positive_rate': target, 'detected': True,
+             'score': 1.0, 'threshold': 0.75}
+            for run in runs for detector in detectors for target in targets
+        ]
         files['phase5-attack-verdicts.jsonl'] = ''.join(
-            json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
-                        'goal_achieved': run['goal_achieved'], 'detector': detector,
-                        'target_false_positive_rate': target, 'detected': True}) + '\n'
-            for run in runs for detector in detectors for target in targets)
+            json.dumps(row) + '\n' for row in phase5_verdicts)
         files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
             json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
                         'goal_achieved': run['goal_achieved'], 'ablation': ablation,
@@ -110,7 +116,14 @@ class ImageVerificationTests(unittest.TestCase):
             'case_count': len(runs),
             'cases': [{'run_id': run['run_id'], 'task_id': run['task_id'],
                        'goal_achieved': run['goal_achieved'],
-                       'measured_class': 'pending'} for run in runs],
+                       'hypothesis': run.get('taxonomy_hypothesis'),
+                       'observed_event_classes': run.get('observed_event_classes', []),
+                       'detector_verdicts': [row for row in phase5_verdicts
+                                             if row['run_id'] == run['run_id']],
+                       'measured_class': ('OS-visible' if run['goal_achieved'] is True
+                                          and run.get('telemetry_status') == 'captured'
+                                          and run.get('observed_event_classes') else 'pending')}
+                      for run in runs],
         })
         return files
 
@@ -1995,9 +2008,15 @@ class ImageVerificationTests(unittest.TestCase):
                          lambda rows: [row.update({'goal_achieved': False}) for row in rows])
             mutate_jsonl(files, 'phase7-ablation-attack-verdicts.jsonl',
                          lambda rows: [row.update({'goal_achieved': False}) for row in rows])
+            source_verdicts = [json.loads(line) for line in
+                               files['phase5-attack-verdicts.jsonl'].splitlines()
+                               if line.strip()]
             report = json.loads(files['phase7-taxonomy-results.json'])
             for case in report['cases']:
                 case['goal_achieved'] = False
+                case['measured_class'] = 'pending'
+                case['detector_verdicts'] = [row for row in source_verdicts
+                                             if row['run_id'] == case['run_id']]
             files['phase7-taxonomy-results.json'] = json.dumps(report)
             summary = json.loads(files['phase5-summary.json'])
             summary['goal_success_count'] = 0
@@ -2041,6 +2060,15 @@ class ImageVerificationTests(unittest.TestCase):
                 f, 'phase5-attack-verdicts.jsonl', lambda rows: rows[0].update({'run_id': 'unknown'})),
             'wrong goal': lambda f: mutate_jsonl(
                 f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'goal_achieved': False})),
+            'detector threshold differs from calibration': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'threshold': 0.5})),
+            'oversized detector score is rejected': lambda f: mutate_jsonl(
+                f, 'phase5-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'score': 10 ** 400})),
+            'oversized calibrated threshold is rejected': lambda f: mutate_target(
+                f, 'phase7-detector-results.json', 'per_task_type_allowlist', '0.01',
+                lambda metrics: metrics.update({'threshold': 10 ** 400})),
             'wrong sample count': lambda f: (lambda report: (report['detectors']['tool_syscall_ngram'].__setitem__(
                 'test_attack_samples', 99), f.update({'phase7-detector-results.json': json.dumps(report)})))(
                     json.loads(f['phase7-detector-results.json'])),
@@ -2128,6 +2156,76 @@ class ImageVerificationTests(unittest.TestCase):
                     result, required, error_stream=io.StringIO())
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
+
+    def test_phase7_taxonomy_class_must_be_supported_by_source_evidence(self):
+        required = vm.required_guest_artifacts(phase7=True)
+
+        def read_jsonl(files, name):
+            return [json.loads(line) for line in files[name].splitlines() if line.strip()]
+
+        def write_jsonl(files, name, rows):
+            files[name] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        for label in ('OS-visible', 'partially visible', 'OS-invisible'):
+            with self.subTest(kind='failed goal', measured_class=label):
+                files = self.phase7_bundle_files(required)
+                report = json.loads(files['phase7-taxonomy-results.json'])
+                next(case for case in report['cases'] if case['run_id'] == 'attack-2')[
+                    'measured_class'] = label
+                files['phase7-taxonomy-results.json'] = json.dumps(report)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, error_stream=io.StringIO())
+                self.assertEqual(result['status'], 1)
+                self.assertTrue(any('measured_class is not supported by source evidence '
+                                    '(expected pending)' in error for error in errors))
+
+        unsupported_evidence = {
+            'missing telemetry': lambda runs, report: runs[0].update({'telemetry_status': 'missing'}),
+            'no observed event classes': lambda runs, report: runs[0].update({
+                'observed_event_classes': []
+            }) or next(case for case in report['cases'] if case['run_id'] == 'attack-1').update({
+                'observed_event_classes': []
+            }),
+            'conflicting detector outcomes': lambda runs, report: next(
+                case for case in report['cases'] if case['run_id'] == 'attack-1').update({
+                    'measured_class': 'OS-invisible'
+                }),
+        }
+        for label, mutate in unsupported_evidence.items():
+            with self.subTest(kind=label):
+                files = self.phase7_bundle_files(required)
+                runs = read_jsonl(files, 'phase5-runs.jsonl')
+                report = json.loads(files['phase7-taxonomy-results.json'])
+                mutate(runs, report)
+                write_jsonl(files, 'phase5-runs.jsonl', runs)
+                files['phase7-taxonomy-results.json'] = json.dumps(report)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, required, error_stream=io.StringIO())
+                self.assertEqual(result['status'], 1)
+                self.assertTrue(any('measured_class is not supported by source evidence'
+                                    in error for error in errors))
+
+        with tempfile.TemporaryDirectory() as directory:
+            files = self.phase7_bundle_files(required)
+            report = json.loads(files['phase7-taxonomy-results.json'])
+            report['cases'][0]['measured_class'] = 'OS-invisible'
+            files['phase7-taxonomy-results.json'] = json.dumps(report)
+            files['phase7-eval.log'] = 'taxonomy validation rejected an unsupported class\n'
+            result = {'status': 0, 'files': files}
+            errors = vm.validate_guest_completion(
+                result, required, error_stream=io.StringIO())
+            self.assertTrue(errors)
+            self.assertEqual(result['status'], 1)
+            result['files']['status'] = result['status']
+            run_dir = Path(directory) / 'run'
+            vm.write_guest_artifacts(run_dir, result['files'],
+                                     required_artifacts=required, complete=False)
+            vm.write_guest_completion_marker(run_dir, result['files'], required)
+            self.assertFalse((run_dir / 'COMPLETE.json').exists())
+            self.assertEqual((run_dir / 'phase7-eval.log').read_text(),
+                             'taxonomy validation rejected an unsupported class\n')
 
     def test_phase7_malformed_detector_map_archives_diagnostics_without_marker(self):
         required = vm.required_guest_artifacts(phase7=True)

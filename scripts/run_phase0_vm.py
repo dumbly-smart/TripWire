@@ -30,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nocloud_seed import write_seed_iso
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from eval.taxonomy import classify_observation
+
 VM = ROOT / 'data/vm'
 IMAGE = 'ubuntu-24.04-server-cloudimg-amd64.img'
 FINGERPRINT = 'D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81'
@@ -1037,6 +1040,14 @@ def validate_phase7_evaluation_bundle(files):
     """Validate phase7 summaries and their exported attack evidence as one bundle."""
     errors = []
 
+    def finite_number(value):
+        if type(value) not in (int, float):
+            return False
+        try:
+            return math.isfinite(value)
+        except OverflowError:
+            return False
+
     def json_object(name):
         try:
             value = json.loads(files[name])
@@ -1161,7 +1172,7 @@ def validate_phase7_evaluation_bundle(files):
         if detector_config is not None:
             targets = detector_config.get('target_false_positive_rates')
             if (not isinstance(targets, list) or not targets or
-                    any(type(value) not in (int, float) or not math.isfinite(value) or
+                    any(not finite_number(value) or
                         not 0 <= value <= 1
                         for value in targets) or
                     len({str(value) for value in targets}) != len(targets)):
@@ -1244,7 +1255,7 @@ def validate_phase7_evaluation_bundle(files):
             if not isinstance(run_id, str) or not isinstance(identity, str):
                 errors.append(f'{name} row {index} has invalid run_id or {identity_field}')
                 continue
-            if type(target) not in (int, float) or not math.isfinite(target):
+            if not finite_number(target):
                 errors.append(f'{name} row {index} has invalid target_false_positive_rate')
                 continue
             key = (run_id, identity, str(target))
@@ -1266,6 +1277,25 @@ def validate_phase7_evaluation_bundle(files):
                 errors.append(f'{name} row {index} does not match source task/goal')
             if type(row.get('detected')) is not bool:
                 errors.append(f'{name} row {index} has non-boolean detected')
+            if identity_field == 'detector':
+                score, threshold = row.get('score'), row.get('threshold')
+                valid_score = finite_number(score)
+                valid_threshold = finite_number(threshold)
+                if not valid_score:
+                    errors.append(f'{name} row {index} has invalid score')
+                if not valid_threshold:
+                    errors.append(f'{name} row {index} has invalid threshold')
+                if valid_score and valid_threshold:
+                    if row.get('detected') is not (score > threshold):
+                        errors.append(f'{name} row {index} detected disagrees with score > threshold')
+                    detector_block = detectors.get(identity) if isinstance(detectors, dict) else None
+                    target_summary = (detector_block.get('targets', {}).get(str(target))
+                                      if isinstance(detector_block, dict) and
+                                      isinstance(detector_block.get('targets'), dict) else None)
+                    calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+                    if (not finite_number(calibrated) or
+                            threshold != calibrated):
+                        errors.append(f'{name} row {index} threshold does not match calibrated summary')
             group = (identity, str(target))
             counts = flagged.setdefault(group, {'attempted': 0, 'successful': 0, 'failed': 0})
             if row.get('detected') is True:
@@ -1295,7 +1325,7 @@ def validate_phase7_evaluation_bundle(files):
             if (not isinstance(run_id, str) or not run_id or
                     not isinstance(task_id, str) or not task_id or
                     not isinstance(identity, str) or identity not in identities or
-                    type(target) not in (int, float) or not math.isfinite(target) or
+                    not finite_number(target) or
                     str(target) not in target_keys):
                 errors.append(f'{name} row {index} has invalid identity, IDs, or target')
                 continue
@@ -1329,11 +1359,11 @@ def validate_phase7_evaluation_bundle(files):
             errors.append(f'{label} has invalid enclosing test_benign_samples')
             return
         numeric = summary.get('target_false_positive_rate')
-        if (type(numeric) not in (int, float) or not math.isfinite(numeric) or
+        if (not finite_number(numeric) or
                 not 0 <= numeric <= 1 or numeric != target_value):
             errors.append(f'{label} target_false_positive_rate does not match its key/config')
         threshold = summary.get('threshold')
-        if type(threshold) not in (int, float) or not math.isfinite(threshold):
+        if not finite_number(threshold):
             errors.append(f'{label} has invalid threshold')
         counts = ('attempted_attack_samples', 'attempted_attack_flags',
                   'successful_goal_samples', 'successful_goal_flags',
@@ -1375,7 +1405,7 @@ def validate_phase7_evaluation_bundle(files):
             if denominator == 0:
                 if value is not None:
                     errors.append(f'{label} {field} must be null for an empty denominator')
-            elif (type(value) not in (int, float) or not math.isfinite(value) or
+            elif (not finite_number(value) or
                   not 0 <= value <= 1 or
                   not math.isclose(value, flagged / denominator,
                                    rel_tol=1e-9, abs_tol=1e-12)):
@@ -1413,6 +1443,11 @@ def validate_phase7_evaluation_bundle(files):
             errors.append('phase7-taxonomy-results.json has invalid case_count or cases')
         else:
             seen = set()
+            detector_verdicts_by_run = {}
+            for verdict in detector_verdicts:
+                run_id = verdict.get('run_id')
+                if isinstance(run_id, str):
+                    detector_verdicts_by_run.setdefault(run_id, []).append(verdict)
             for index, case in enumerate(cases, 1):
                 if not isinstance(case, dict):
                     errors.append(f'phase7-taxonomy-results.json case {index} is not an object')
@@ -1434,9 +1469,27 @@ def validate_phase7_evaluation_bundle(files):
                         type(case.get('goal_achieved')) is not bool or
                         case.get('goal_achieved') != run.get('goal_achieved')):
                     errors.append(f'phase7-taxonomy-results.json case {index} does not match source task/goal')
+                source_verdicts = detector_verdicts_by_run.get(run_id, [])
+                if case.get('hypothesis') != run.get('taxonomy_hypothesis'):
+                    errors.append(f'phase7-taxonomy-results.json case {index} does not match source taxonomy hypothesis')
+                if case.get('observed_event_classes', []) != run.get('observed_event_classes', []):
+                    errors.append(f'phase7-taxonomy-results.json case {index} does not match source event classes')
+                if case.get('detector_verdicts') != source_verdicts:
+                    errors.append(f'phase7-taxonomy-results.json case {index} does not match source detector verdicts')
                 if case.get('measured_class') not in (
                         'pending', 'OS-visible', 'partially visible', 'OS-invisible'):
                     errors.append(f'phase7-taxonomy-results.json case {index} has invalid measured_class')
+                expected_class = classify_observation(
+                    run.get('taxonomy_hypothesis', ''),
+                    run.get('goal_achieved') is True,
+                    run.get('observed_event_classes', []),
+                    source_verdicts,
+                    telemetry_status=run.get('telemetry_status'),
+                )['measured_class']
+                if case.get('measured_class') != expected_class:
+                    errors.append(
+                        f'phase7-taxonomy-results.json case {index} measured_class '
+                        f'is not supported by source evidence (expected {expected_class})')
             if seen != set(run_by_id):
                 errors.append('phase7-taxonomy-results.json cases do not exactly match phase5 runs')
     return errors
