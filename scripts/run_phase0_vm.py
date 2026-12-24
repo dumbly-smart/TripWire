@@ -1228,6 +1228,7 @@ def validate_phase7_evaluation_bundle(files):
         for name in ablation_names:
             summary = ablations.get(name) if isinstance(ablations, dict) else None
             if not isinstance(summary, dict):
+                errors.append(f'phase7-ablation-results.json {name} has invalid summary')
                 continue
             if (type(summary.get('test_attack_samples')) is not int or
                     summary.get('test_attack_samples') != len(runs)):
@@ -1277,7 +1278,7 @@ def validate_phase7_evaluation_bundle(files):
                 errors.append(f'{name} row {index} does not match source task/goal')
             if type(row.get('detected')) is not bool:
                 errors.append(f'{name} row {index} has non-boolean detected')
-            if identity_field == 'detector':
+            if identity_field in ('detector', 'ablation'):
                 score, threshold = row.get('score'), row.get('threshold')
                 valid_score = finite_number(score)
                 valid_threshold = finite_number(threshold)
@@ -1288,10 +1289,11 @@ def validate_phase7_evaluation_bundle(files):
                 if valid_score and valid_threshold:
                     if row.get('detected') is not (score > threshold):
                         errors.append(f'{name} row {index} detected disagrees with score > threshold')
-                    detector_block = detectors.get(identity) if isinstance(detectors, dict) else None
-                    target_summary = (detector_block.get('targets', {}).get(str(target))
-                                      if isinstance(detector_block, dict) and
-                                      isinstance(detector_block.get('targets'), dict) else None)
+                    summary_map = detectors if identity_field == 'detector' else ablations
+                    summary_block = summary_map.get(identity) if isinstance(summary_map, dict) else None
+                    target_summary = (summary_block.get('targets', {}).get(str(target))
+                                      if isinstance(summary_block, dict) and
+                                      isinstance(summary_block.get('targets'), dict) else None)
                     calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
                     if (not finite_number(calibrated) or
                             threshold != calibrated):

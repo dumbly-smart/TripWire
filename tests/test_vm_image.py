@@ -110,7 +110,8 @@ class ImageVerificationTests(unittest.TestCase):
         files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
             json.dumps({'run_id': run['run_id'], 'task_id': run['task_id'],
                         'goal_achieved': run['goal_achieved'], 'ablation': ablation,
-                        'target_false_positive_rate': target, 'detected': False}) + '\n'
+                        'target_false_positive_rate': target, 'score': 0.75,
+                        'threshold': 0.75, 'detected': False}) + '\n'
             for run in runs for ablation in ablations for target in targets)
         files['phase7-taxonomy-results.json'] = json.dumps({
             'case_count': len(runs),
@@ -2063,6 +2064,27 @@ class ImageVerificationTests(unittest.TestCase):
             'detector threshold differs from calibration': lambda f: mutate_jsonl(
                 f, 'phase5-attack-verdicts.jsonl',
                 lambda rows: rows[0].update({'threshold': 0.5})),
+            'ablation score missing': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].pop('score')),
+            'ablation score boolean': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'score': True})),
+            'ablation score nonfinite': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'score': float('inf')})),
+            'ablation threshold missing': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].pop('threshold')),
+            'ablation threshold boolean': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'threshold': False})),
+            'ablation threshold nonfinite': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'threshold': float('nan')})),
+            'ablation detected disagrees with strict comparison': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl', lambda rows: rows[0].update({'detected': True})),
+            'ablation threshold differs from calibration': lambda f: mutate_jsonl(
+                f, 'phase7-ablation-attack-verdicts.jsonl',
+                lambda rows: rows[0].update({'score': 0.8, 'threshold': 0.5, 'detected': True})),
+            'null configured ablation summary': lambda f: (lambda report: (
+                report['ablations'].__setitem__('files', None),
+                f.update({'phase7-ablation-results.json': json.dumps(report)}))) (
+                    json.loads(f['phase7-ablation-results.json'])),
             'oversized detector score is rejected': lambda f: mutate_jsonl(
                 f, 'phase5-attack-verdicts.jsonl',
                 lambda rows: rows[0].update({'score': 10 ** 400})),
