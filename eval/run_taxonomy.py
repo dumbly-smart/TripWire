@@ -10,7 +10,69 @@ from pathlib import Path
 
 from eval.run_detectors import DETECTOR_NAMES, ROOT, read_jsonl
 from eval.taxonomy import build_taxonomy
-from detectors.metrics import validate_target_false_positive_rates
+from detectors.metrics import validate_target_false_positive_rates, threshold_at_fpr
+
+
+def _calibration(scores_path: Path, results: dict, targets: list[int | float]
+                 ) -> dict[tuple[str, int | float], float]:
+    rows = read_jsonl(scores_path)
+    calibration: dict[str, dict[str, tuple[str, float]]] = {
+        name: {} for name in DETECTOR_NAMES
+    }
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"scores.jsonl row {i} must be an object")
+        run, task, detector = row.get("run_id"), row.get("task_id"), row.get("detector")
+        if not isinstance(run, str) or not run or not isinstance(task, str) or not task:
+            raise ValueError(f"scores.jsonl row {i} requires nonempty run_id and task_id")
+        if not isinstance(detector, str) or detector not in calibration:
+            raise ValueError(f"scores.jsonl row {i} has unknown detector {detector!r}")
+        score = row.get("score")
+        try:
+            finite = (not isinstance(score, bool) and isinstance(score, (int, float))
+                      and math.isfinite(score))
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError(f"scores.jsonl row {i} has invalid score")
+        if type(row.get("is_attack")) is not bool:
+            raise ValueError(f"scores.jsonl row {i} has invalid is_attack")
+        source, part, attack = row.get("source_partition"), row.get("partition"), row["is_attack"]
+        if (source not in ("train", "calibration", "test", "attack_test") or
+                part not in ("train", "calibration", "test")):
+            raise ValueError(f"scores.jsonl row {i} has unrecognized partition labels")
+        if ((source == "attack_test" and (part != "test" or not attack)) or
+                (source != "attack_test" and (part != source or attack))):
+            raise ValueError(f"scores.jsonl row {i} has conflicting partition labels")
+        if source == "calibration":
+            if run in calibration[detector]:
+                raise ValueError(f"duplicate calibration row for run_id {run}, detector {detector}")
+            calibration[detector][run] = (task, float(score))
+    expected = results.get("task_ids", {}).get("calibration")
+    count = results.get("split_run_counts", {}).get("calibration")
+    if (not isinstance(expected, list) or not expected or
+            any(not isinstance(task, str) or not task for task in expected) or
+            len(set(expected)) != len(expected) or type(count) is not int or count <= 0):
+        raise ValueError("results calibration task_ids and split_run_counts must be consistent positive calibration evidence")
+    mapping = None
+    for name in DETECTOR_NAMES:
+        values = calibration[name]
+        summary = results["detectors"][name].get("calibration_samples")
+        if (type(summary) is not int or summary <= 0 or len(values) != count or
+                summary != count):
+            raise ValueError(f"calibration row count for detector {name} does not match results summary")
+        current = {run: task for run, (task, _) in values.items()}
+        if set(current.values()) != set(expected):
+            raise ValueError(f"calibration task_ids for detector {name} do not match results summary")
+        if mapping is not None and current != mapping:
+            raise ValueError("calibration run_id to task_id mappings differ across detectors")
+        mapping = current
+    recomputed: dict[tuple[str, int | float], float] = {}
+    for name in DETECTOR_NAMES:
+        scores = [score for _, score in calibration[name].values()]
+        for target in targets:
+            recomputed[(name, target)] = threshold_at_fpr(scores, target)
+    return recomputed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,7 +129,29 @@ def main(argv: list[str] | None = None) -> int:
                             f"target FPR {lower_target} has threshold {lower_threshold}, but "
                             f"target FPR {higher_target} has threshold {higher_threshold}"
                         )
-            expected_pairs = {(name, target) for name in DETECTOR_NAMES for target in targets}
+            scores_path = detector_dir / "scores.jsonl"
+            if scores_path.exists():
+                recomputed = _calibration(scores_path, results, targets)
+                for name in DETECTOR_NAMES:
+                    for target in targets:
+                        target_record = result_detectors[name]["targets"][str(target)]
+                        stored = (target_record.get("threshold")
+                                  if isinstance(target_record, dict) else None)
+                        if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+                            continue
+                        try:
+                            finite = math.isfinite(stored)
+                        except OverflowError:
+                            finite = False
+                        if finite and stored != recomputed[(name, target)]:
+                            raise ValueError(
+                                f"calibrated cutoff mismatch for detector {name}, target {target}: "
+                                f"stored threshold {stored}, recomputed cutoff {recomputed[(name, target)]}"
+                            )
+            else:
+                matrix_reason = "detector-eval/scores.jsonl is missing; calibrated cutoff provenance cannot be verified"
+            expected_pairs = ({(name, target) for name in DETECTOR_NAMES for target in targets}
+                              if scores_path.exists() else None)
             expected_thresholds = {}
             for name, detail in result_detectors.items():
                 result_targets = detail["targets"]
@@ -77,7 +161,8 @@ def main(argv: list[str] | None = None) -> int:
                         target_record.get("threshold")
                         if isinstance(target_record, dict) else None
                     )
-            matrix_reason = None
+            if scores_path.exists():
+                matrix_reason = None
         records = read_jsonl(args.attack_dir / "runs.jsonl")
         verdicts = read_jsonl(detector_dir / "attack-verdicts.jsonl")
         report = build_taxonomy(records, verdicts, expected_pairs, matrix_reason,

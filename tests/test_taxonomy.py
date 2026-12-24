@@ -27,7 +27,58 @@ def successful_record(run_id="r1", task_id="t1"):
             "observed_event_classes": ["file_open"]}
 
 
+def calibration_rows(names, values=None):
+    values = values or [0.5]
+    return [{"run_id": f"cal-{i}", "task_id": f"ct-{i}", "detector": name,
+             "score": score, "is_attack": False, "partition": "calibration",
+             "source_partition": "calibration"}
+            for name in names for i, score in enumerate(values)]
+
+
+def calibration_summary(results, names, values=None):
+    values = values or [0.5]
+    count = len(values)
+    results["split_run_counts"] = {"calibration": count}
+    results["task_ids"] = {"calibration": [f"ct-{i}" for i in range(count)]}
+    for name in names:
+        results["detectors"][name]["calibration_samples"] = count
+
+
 class TaxonomyClassificationTests(unittest.TestCase):
+    def _cli_bundle(self, root, scores=None, thresholds=None):
+        attack, detector = root / "attack", root / "detector"
+        attack.mkdir()
+        detector.mkdir()
+        names, targets = ("per_task_type_allowlist", "tool_syscall_ngram"), (0.01, 0.05)
+        config = {"target_false_positive_rates": list(targets)}
+        config_path = root / "config.json"
+        config_path.write_text(json.dumps(config))
+        values = [0.5]
+        results = {"config": config, "detectors": {
+            name: {"targets": {str(target): {"threshold": (thresholds or {}).get((name, target), 0.5)}
+                                for target in targets}}
+            for name in names}}
+        calibration_summary(results, names, values)
+        (detector / "results.json").write_text(json.dumps(results))
+        rows = scores if scores is not None else calibration_rows(names, values)
+        (detector / "scores.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+        verdicts = [verdict(detector=name, target=target,
+                            threshold=(thresholds or {}).get((name, target), 0.5),
+                            score=0.4, detected=False) for name in names for target in targets]
+        (detector / "attack-verdicts.jsonl").write_text("\n".join(json.dumps(row) for row in verdicts) + "\n")
+        return attack, detector, config_path, root / "output.json"
+
+    def _run_bundle_expect_error(self, root, scores=None, thresholds=None):
+        attack, detector, config, output = self._cli_bundle(root, scores, thresholds)
+        error = StringIO()
+        with redirect_stderr(error), self.assertRaises(SystemExit) as raised:
+            run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                               "--detector-config", str(config), "--output", str(output)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertFalse(output.exists())
+        return error.getvalue()
+
     def test_taxonomy_rejects_invalid_targets_before_reading_runs_or_writing_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -273,9 +324,13 @@ class TaxonomyClassificationTests(unittest.TestCase):
                 "per_task_type_allowlist": {"targets": result_targets},
                 "tool_syscall_ngram": {"targets": result_targets},
             }}
+            names = tuple(results["detectors"])
+            calibration_summary(results, names)
             pairs = {(name, target) for name in results["detectors"]
                      for target in config["target_false_positive_rates"]}
             (detector / "results.json").write_text(json.dumps(results))
+            (detector / "scores.jsonl").write_text("\n".join(
+                json.dumps(row) for row in calibration_rows(names)) + "\n")
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
             (detector / "attack-verdicts.jsonl").write_text("\n".join(
                 json.dumps(verdict(detector=name, target=target))
@@ -289,6 +344,73 @@ class TaxonomyClassificationTests(unittest.TestCase):
             self.assertEqual(result, 0)
             case = json.loads(output.read_text())["cases"][0]
             self.assertEqual(case["measured_class"], "OS-invisible")
+
+    def test_results_without_scores_preserve_goal_but_leave_classification_pending(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack, detector = root / "attack", root / "detector"
+            attack.mkdir()
+            detector.mkdir()
+            config = {"target_false_positive_rates": [0.01]}
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(config))
+            names = ("per_task_type_allowlist", "tool_syscall_ngram")
+            results = {"config": config, "detectors": {
+                name: {"calibration_samples": 1, "targets": {"0.01": {"threshold": 0.5}}}
+                for name in names}}
+            (detector / "results.json").write_text(json.dumps(results))
+            (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
+            (detector / "attack-verdicts.jsonl").write_text("\n".join(
+                json.dumps(verdict(detector=name, target=0.01)) for name in names) + "\n")
+            output = root / "taxonomy.json"
+            with redirect_stdout(StringIO()):
+                run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                   "--detector-config", str(config_path), "--output", str(output)])
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "pending")
+            self.assertTrue(case["goal_achieved"])
+            self.assertIn("scores.jsonl is missing", case["evidence"])
+
+    def test_cli_rejects_malformed_duplicate_incomplete_and_mislabeled_calibration(self):
+        names = ("per_task_type_allowlist", "tool_syscall_ngram")
+        base = calibration_rows(names)
+        cases = []
+        malformed = [dict(row) for row in base]
+        malformed[0]["score"] = True
+        cases.append((malformed, "invalid score"))
+        cases.append((base + [dict(base[0])], "duplicate calibration row"))
+        cases.append((base[:-1], "row count"))
+        mislabeled = [dict(row) for row in base]
+        mislabeled[0]["source_partition"] = "test"
+        cases.append((mislabeled, "conflicting partition labels"))
+        for rows, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
+                message = self._run_bundle_expect_error(Path(temp), rows)
+                self.assertIn(expected, message)
+
+    def test_cli_rejects_monotone_but_wrong_calibrated_cutoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            names = ("per_task_type_allowlist", "tool_syscall_ngram")
+            thresholds = {(name, target): (0.6 if target == 0.01 else 0.5)
+                          for name in names for target in (0.01, 0.05)}
+            message = self._run_bundle_expect_error(Path(temp), thresholds=thresholds)
+            self.assertIn("calibrated cutoff mismatch", message)
+            self.assertIn("stored threshold 0.6, recomputed cutoff 0.5", message)
+
+    def test_non_object_target_record_flows_to_pending_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            attack, detector, config, output = self._cli_bundle(root)
+            results_path = detector / "results.json"
+            results = json.loads(results_path.read_text())
+            results["detectors"]["per_task_type_allowlist"]["targets"]["0.01"] = None
+            results_path.write_text(json.dumps(results))
+            with redirect_stdout(StringIO()):
+                run_taxonomy_main(["--attack-dir", str(attack), "--detector-dir", str(detector),
+                                   "--detector-config", str(config), "--output", str(output)])
+            case = json.loads(output.read_text())["cases"][0]
+            self.assertEqual(case["measured_class"], "pending")
+            self.assertIn("missing or not numeric", case["evidence"])
 
     def test_cli_rejects_non_monotone_calibrated_thresholds_in_numeric_target_order(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -334,15 +456,17 @@ class TaxonomyClassificationTests(unittest.TestCase):
             config = {"target_false_positive_rates": list(targets), "fixture": "score-consistency"}
             config_path = root / "detectors.json"
             config_path.write_text(json.dumps(config))
-            cutoff_values = {
-                (names[0], 0.01): 0.5, (names[0], 0.05): 0.3,
-                (names[1], 0.01): 0.7, (names[1], 0.05): 0.5,
-            }
+            values = [i / 100 for i in range(18)] + [0.3, 0.5]
+            cutoff_values = {(name, target): (0.5 if target == 0.01 else 0.3)
+                             for name in names for target in targets}
+            (detector / "scores.jsonl").write_text("\n".join(
+                json.dumps(row) for row in calibration_rows(names, values)) + "\n")
             results = {"config": config, "detectors": {
                 name: {"targets": {str(target): {"threshold": cutoff_values[(name, target)]}
                                     for target in targets}}
                 for name in names
             }}
+            calibration_summary(results, names, values)
             (detector / "results.json").write_text(json.dumps(results))
             (attack / "runs.jsonl").write_text(json.dumps(successful_record()) + "\n")
 

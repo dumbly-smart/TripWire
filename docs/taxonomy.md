@@ -17,6 +17,12 @@ numeric scores and thresholds. Each verdict's `detected` value must agree with
 the evaluator's strict `score > threshold` rule; a score equal to its threshold
 is unflagged. The verdict threshold must also exactly match the calibrated
 cutoff stored in `detector-eval/results.json` for that detector and target FPR.
+The CLI independently recomputes those cutoffs from `detector-eval/scores.jsonl`.
+It checks the calibration partition labels, one benign score per run and
+detector, matching run/task mappings, and the calibration counts and task IDs
+recorded in `results.json`. A missing score artifact leaves classifications
+pending; malformed or incomplete calibration evidence, or a stored cutoff that
+differs from recomputation, rejects taxonomy output.
 For each run, every FPR-target verdict from the same detector must record the
 same score: the evaluator scores a sample once, then compares that score with
 each target's cutoff. Thresholds and detected decisions may differ by FPR.
