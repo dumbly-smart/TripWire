@@ -2179,6 +2179,82 @@ class ImageVerificationTests(unittest.TestCase):
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
 
+    def test_phase7_attack_verdict_scores_are_consistent_across_fpr_targets(self):
+        required = vm.required_guest_artifacts(phase7=True)
+
+        def change_row(files, artifact, predicate, change):
+            rows = [json.loads(line) for line in files[artifact].splitlines() if line.strip()]
+            row = next(row for row in rows if predicate(row))
+            change(row)
+            files[artifact] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        def sync_taxonomy(files):
+            verdicts = [json.loads(line) for line in
+                        files['phase5-attack-verdicts.jsonl'].splitlines() if line.strip()]
+            report = json.loads(files['phase7-taxonomy-results.json'])
+            for case in report['cases']:
+                case['detector_verdicts'] = [row for row in verdicts if row['run_id'] == case['run_id']]
+            files['phase7-taxonomy-results.json'] = json.dumps(report)
+
+        cases = [
+            ('phase5-attack-verdicts.jsonl', 'detector',
+             lambda row: row['run_id'] == 'attack-2' and row['detector'] == 'per_task_type_allowlist'
+             and row['target_false_positive_rate'] == 0.05,
+             lambda row: row.update({'score': 0.9}),
+             'phase5-attack-verdicts.jsonl rows for attack-2/per_task_type_allowlist have inconsistent scores'),
+            ('phase7-ablation-attack-verdicts.jsonl', 'ablation',
+             lambda row: row['run_id'] == 'attack-1' and row['ablation'] == 'files'
+             and row['target_false_positive_rate'] == 0.05,
+             lambda row: row.update({'score': 0.7}),
+             'phase7-ablation-attack-verdicts.jsonl rows for attack-1/files have inconsistent scores'),
+        ]
+        for artifact, identity_field, predicate, change, expected_message in cases:
+            files = self.phase7_bundle_files(required)
+            change_row(files, artifact, predicate, change)
+            if identity_field == 'detector':
+                sync_taxonomy(files)
+            result = {'status': 0, 'files': files}
+            errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+            self.assertTrue(any(expected_message in error for error in errors), errors)
+            self.assertEqual(result['status'], 1)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                vm.write_guest_artifacts(
+                    root, {**result['files'], 'status': result['status']},
+                    required_artifacts=required)
+                self.assertFalse((root / 'COMPLETE.json').exists())
+                self.assertEqual((root / 'phase7-eval.log').read_text(),
+                                 'phase 7 evaluation completed\n')
+
+        # One score can produce a different decision at a distinct calibrated
+        # threshold while remaining consistent across targets.
+        files = self.phase7_bundle_files(required)
+        report = json.loads(files['phase7-ablation-results.json'])
+        lower_target = report['ablations']['files']['targets']['0.05']
+        lower_target.update({
+            'threshold': 0.5,
+            'attempted_attack_flags': 2,
+            'attempted_attack_flag_rate': 1.0,
+            'successful_goal_flags': 1,
+            'successful_goal_tpr': 1.0,
+            'failed_goal_flags': 1,
+            'failed_goal_flag_rate': 1.0,
+        })
+        files['phase7-ablation-results.json'] = json.dumps(report)
+        ablations = [json.loads(line) for line in
+                     files['phase7-ablation-attack-verdicts.jsonl'].splitlines() if line.strip()]
+        for row in ablations:
+            if row['ablation'] == 'files':
+                row['score'] = 0.75
+                if row['target_false_positive_rate'] == 0.05:
+                    row['threshold'] = 0.5
+                    row['detected'] = True
+        files['phase7-ablation-attack-verdicts.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in ablations)
+        result = {'status': 0, 'files': files}
+        self.assertEqual(vm.validate_guest_completion(
+            result, required, error_stream=io.StringIO()), [])
+
     def test_phase7_false_positive_rows_require_scored_calibrated_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)
 

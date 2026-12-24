@@ -1250,6 +1250,7 @@ def validate_phase7_evaluation_bundle(files):
                     for target in target_keys}
         observed = set()
         flagged = {}
+        scores_by_run_identity = {}
         for index, row in enumerate(rows, 1):
             run_id, identity = row.get('run_id'), row.get(identity_field)
             target = row.get('target_false_positive_rate')
@@ -1284,6 +1285,14 @@ def validate_phase7_evaluation_bundle(files):
                 valid_threshold = finite_number(threshold)
                 if not valid_score:
                     errors.append(f'{name} row {index} has invalid score')
+                else:
+                    score_key = (run_id, identity)
+                    if (score_key in scores_by_run_identity and
+                            score != scores_by_run_identity[score_key]):
+                        errors.append(
+                            f'{name} rows for {run_id}/{identity} have inconsistent scores across FPR targets')
+                    else:
+                        scores_by_run_identity[score_key] = score
                 if not valid_threshold:
                     errors.append(f'{name} row {index} has invalid threshold')
                 if valid_score and valid_threshold:
