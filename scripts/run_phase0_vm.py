@@ -2265,6 +2265,7 @@ def main():
 set -uo pipefail
 status=0
 source_verified=0
+MODEL_ACQUISITION=MODEL_ACQUISITION_FLAG
 : > /root/source-verification.log
 archive_digest=$(sha256sum /root/repo.tar 2>/dev/null | cut -d ' ' -f 1)
 status=$?
@@ -2345,21 +2346,21 @@ if [ "$status" -eq 0 ]; then
     status=$?
     fi
 fi
-if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
+if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" != true ]; then
     install -d -o ubuntu -g ubuntu /opt/tripwire/build
     chown -R ubuntu:ubuntu /opt/tripwire/build
     su ubuntu -s /bin/bash -c 'cd /opt/tripwire && make check ENVIRONMENT_LOCK="ENVIRONMENT_LOCK_PATH" && TRIPWIRE_SOURCE_PROVENANCE=/var/lib/tripwire/source-provenance.json make test' > /root/acceptance.log 2>&1
     status=$?
+    if [ "$status" -eq 0 ]; then
+        bash /opt/tripwire/scripts/smoke_bpf.sh > /root/smoke.log 2>&1
+        status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+        bash /opt/tripwire/scripts/smoke_agent_join.sh > /root/smoke-agent-join.log 2>&1
+        status=$?
+    fi
 fi
-if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
-    bash /opt/tripwire/scripts/smoke_bpf.sh > /root/smoke.log 2>&1
-    status=$?
-fi
-if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" != "true" ]; then
-    bash /opt/tripwire/scripts/smoke_agent_join.sh > /root/smoke-agent-join.log 2>&1
-    status=$?
-fi
-if [ "$status" -eq 0 ] && [ "MODEL_ACQUISITION" = "true" ]; then
+if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=model-acquisition-only' > /dev/ttyS0
     python3 - "MODEL_ACQUISITION_CONFIG" GUEST_MEMORY_MIB <<'PY' > /root/model-acquisition-preflight.json
 import hashlib
@@ -2736,6 +2737,8 @@ systemctl poweroff
                                         f'"{str(options.positive_controls).lower()}" = "true"')
     guest_script = replace_guest_mode_flag(guest_script, 'MODEL_ACQUISITION',
                                            model_acquisition)
+    guest_script = guest_script.replace('MODEL_ACQUISITION_FLAG',
+                                        str(bool(model_acquisition)).lower())
     guest_script = guest_script.replace('MODEL_ACQUISITION_CONFIG', str(selected_model_config_path))
     guest_script = guest_script.replace('GUEST_MEMORY_MIB', str(memory_mib))
     guest_script = guest_script.replace('PAIRED_MODEL_CONFIG_PATH', str(selected_model_config_path))

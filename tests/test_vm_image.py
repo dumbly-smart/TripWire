@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1363,14 +1364,36 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertIn('tee /dev/ttyS0 > /root/model-install.log', script)
 
     def test_acquisition_mode_resolves_both_guest_acceptance_gates(self):
-        template = ('if [ "MODEL_ACQUISITION" != "true" ]; then tests; fi\n'
-                    'if [ "MODEL_ACQUISITION" = "true" ]; then acquire; fi\n')
-        enabled = vm.replace_guest_mode_flag(template, 'MODEL_ACQUISITION', True)
-        disabled = vm.replace_guest_mode_flag(template, 'MODEL_ACQUISITION', False)
-        self.assertIn('if [ "true" != "true" ]; then tests; fi', enabled)
-        self.assertIn('if [ "true" = "true" ]; then acquire; fi', enabled)
-        self.assertIn('if [ "false" != "true" ]; then tests; fi', disabled)
-        self.assertIn('if [ "false" = "true" ]; then acquire; fi', disabled)
+        source = (Path(__file__).resolve().parents[1] /
+                  'scripts/run_phase0_vm.py').read_text()
+        template = re.search(r"guest_script = r'''(.*?)'''", source, re.DOTALL).group(1)
+
+        def render(acquisition):
+            result = vm.replace_guest_mode_flag(template, 'MODEL_ACQUISITION', acquisition)
+            return result.replace('MODEL_ACQUISITION_FLAG', str(acquisition).lower())
+
+        enabled = render(True)
+        disabled = render(False)
+        acceptance_guard = 'if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" != true ]; then'
+        checks = ('make check ENVIRONMENT_LOCK=', 'scripts/smoke_bpf.sh',
+                  'scripts/smoke_agent_join.sh')
+        for rendered in (enabled, disabled):
+            self.assertEqual(rendered.count('MODEL_ACQUISITION='), 1)
+            self.assertIn(acceptance_guard, rendered)
+            guard_start = rendered.index(acceptance_guard)
+            guard_end = rendered.index('\nfi\nif [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]',
+                                       guard_start)
+            guarded_checks = rendered[guard_start:guard_end]
+            positions = [guarded_checks.index(check) for check in checks]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn('if [ "$status" -eq 0 ]; then', guarded_checks)
+            self.assertIn('if [ "$status" -eq 0 ] && [ "$MODEL_ACQUISITION" = true ]; then',
+                          rendered)
+
+        self.assertIn('MODEL_ACQUISITION=true', enabled)
+        self.assertIn('MODEL_ACQUISITION=false', disabled)
+        self.assertIn('[ "$MODEL_ACQUISITION" != true ]', enabled)
+        self.assertIn('[ "$MODEL_ACQUISITION" != true ]', disabled)
 
     def test_guest_startup_cleanup_rejects_untrusted_run_directory_names(self):
         with self.assertRaisesRegex(ValueError, 'unexpected name'):
