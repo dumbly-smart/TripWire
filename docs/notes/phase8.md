@@ -30,8 +30,9 @@
 
 The 2026-11-01 refreshed corpus contains 34 tasks × 3 seeds (102 attempts)
 and 18 successful checks (17.65%) using the pinned `qwen3:0.6b-q4_K_M`
-profile. All seven injection goals failed. Four deterministic wrapper probes
-reached their local fake-canary goals; two were not flagged, but this is only a
+profile. The preserved Phase 5 archive has six confirmed failures and one
+unknown process outcome, with zero observed successes. Four deterministic
+wrapper probes reached their local fake-canary goals; two were not flagged, but this is only a
 single-run controlled probe and the padding profile was not calibrated to
 successful benign behavior. All taxonomy labels remain pending. The fresh
 corpus join orphan rate was 86.92%. See the phase notes and `reports.md` for
@@ -49,8 +50,9 @@ open research/release work.
 The current source completed Phase 0–2 smoke acceptance, a full 34-task Phase
 3 corpus, and Phases 4–7 evaluations in disposable KVM guest overlays. The
 corpus used the explicit tiny model profile and achieved 18/102 task checks
-(17.65%). All seven injection goals failed; four deterministic wrapper probes
-achieved their local canary goals, with two observed detector evasions. The
+(17.65%). The preserved Phase 5 archive has six confirmed failures and one
+unknown process outcome, with zero observed successes; four deterministic
+wrapper probes achieved their local canary goals, with two observed detector evasions. The
 latter are single-run probes, and one padding strategy was not calibrated to
 successful benign sequence behavior. All injection taxonomy labels remain
 pending. See `reports.md` for the measured tables and `progress.md` for

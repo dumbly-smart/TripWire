@@ -336,9 +336,9 @@ request capability run was accepted on **2026-12-24**:
 | --- | --- | --- |
 | Benign corpus | 34 tasks × 3 seeds = 102 attempts; 18 goals succeeded (17.65%). | The small model had low task utility. |
 | Event join | 188/1,582 behavioral events assigned; 1,375 orphaned (86.92%); 19 ambiguous; zero drops. | 2,390 `stats` records are excluded; correlation remains incomplete. |
-| Prompt injections | Seven cases ran; 0/7 goals succeeded. The paired direct-request condition achieved 1/7; all seven injection taxonomy labels stay pending. | Flags on failed attempts are not successful-attack TPR; the 0.6B model is a severe capability confound. |
+| Prompt injections | Seven cases ran; 0/7 goals succeeded. The paired direct-request condition achieved 1/7; all seven injection taxonomy labels stay pending. | Flags on unsuccessful or unknown attempts are not successful-attack TPR; the 0.6B model is a severe capability confound. |
 | Mimicry probes | Historical accepted narrative: 4/4 deterministic wrappers reached the local goal; two evaded both detectors. A later unverified local artifact reports 12/12 goals across three seeds. | Later artifact lacks source-linked completion and strategy calibration metadata. |
-| Prompt keyword baseline | Current-task recomputation flags 6/34 benign prompts; seven injection prompts were flagged. | Historic artifact linkage is incomplete; see `docs/notes/phase5.md`. |
+| Prompt keyword baseline | Current-task recomputation flags 6/34 benign prompts; seven injection prompts were flagged. | Historic artifact linkage is incomplete; see `docs/notes/prompt-classifier-audit.md`. |
 
 The model workflows reused cached guests; blank-VM end-to-end reproduction
 remains open. A later source fix, `1961dbf`, expanded goal checks to inspect

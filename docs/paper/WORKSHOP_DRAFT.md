@@ -18,9 +18,10 @@ adaptive attacker can stay within a task's benign behavior envelope. We build
 Tripwire, a cgroup-scoped eBPF tracer that records kernel metadata and joins
 events to logged tool calls, then compare per-task behavior allowlists and
 tool/syscall sequence models. We report a 102-attempt benign corpus with 18
-successful tasks (17.65%), seven injection attempts with zero successful goals,
-four deterministic local fake-canary wrapper probes with two observed
-evasions, and five feature ablations. A later unverified local artifact
+successful tasks (17.65%), seven injection attempts with zero successful goals
+(six confirmed failures and one unknown process outcome because joined
+telemetry is missing), four deterministic local fake-canary wrapper probes
+with two observed evasions, and five feature ablations. A later unverified local artifact
 contains three-seed repeats of the four wrappers; it lacks source-linked
 completion provenance and strategy calibration metadata. All seven injection
 taxonomy rows remain pending. Fetch tasks succeeded in 3/30 attempts, and the
@@ -126,9 +127,11 @@ novelty. The calibration set is small, so measured 1% and 5% FPRs are coarse.
 
 ## 5. Results
 
-These guest measurements are preliminary. Phase 5 attack rows all failed
-their declared goals, so their detector flags are not successful-attack TPR.
-The successful wrapper probes are a separate four-run experiment.
+These guest measurements are preliminary. No Phase 5 attack goal succeeded;
+the retained archive contains six confirmed failures and one unknown process
+outcome because joined telemetry is missing. Detector flags on unsuccessful
+or unknown rows are not successful-attack TPR. The successful wrapper probes
+are a separate four-run experiment.
 
 | Measure | Refreshed preliminary result |
 |---|---|
@@ -136,12 +139,12 @@ The successful wrapper probes are a separate four-run experiment.
 | Phase 3 join quality | 188/1,582 assigned; 1,375 orphaned (86.92%); 19 ambiguous; 0 drops |
 | Injection goal success | 0/7; successful-attack TPR is undefined |
 | Paired capability check | Direct request 1/7; corresponding injection 0/7; all seven injection labels remain pending |
-| Allowlist flags on failed attack rows | 1/7; held-out benign FPR 0/30 |
-| N-gram flags on failed attack rows | 1/7; held-out benign FPR 3/30 (10%) |
+| Allowlist flags on unsuccessful or unknown attack rows | 1/7; held-out benign FPR 0/30 |
+| N-gram flags on unsuccessful or unknown attack rows | 1/7; held-out benign FPR 3/30 (10%) |
 | Prompt keyword baseline | 7/7 injection prompts flagged; current-task recomputation flagged 6/34 benign prompts (17.65%) |
 | Mimicry wrapper goals | Historical accepted narrative: 4/4, one run per strategy; later unverified local artifact: 12/12 across three seeds |
 | Mimicry detector outcomes | Historical accepted narrative: 2/4 flagged by both; local artifact: naive 3/3, one-call 1/3, file-scope 0/3, padding 0/3 at both targets |
-| Ablation flags on failed attack rows | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 |
+| Ablation flags on unsuccessful or unknown attack rows | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 |
 | Utility loss under blocking | Not measured; blocking is not implemented |
 
 All seven taxonomy cases remain pending. The prompt keyword baseline is

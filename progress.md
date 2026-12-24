@@ -112,9 +112,9 @@ source hashes, and event-level dispositions are in
 | 2 — correlation | Tool-call JSONL, process ancestry join, 250 ms late-event grace, and orphan/ambiguous reporting exist. | 2026-12-18 ten-task smoke: 428/2,204 behavioral events assigned; 1,776 orphaned (80.5808%), 0 ambiguous, 4 stats. Smoke passed; attribution remains poor. |
 | 3 — benign corpus | 34 task definitions; three seeds and pinned local model profiles. | Fresh 34-task × 3-seed corpus completed: 18/102 successes (17.65%). Tiny 0.6B model is a severe utility confound; join orphan rate was 86.92%. |
 | 4 — detectors | Per-task-type allowlist, tool/syscall n-grams, held-out task split, FPR thresholds and FP-cause output exist. | Evaluated on the refreshed corpus. N-gram produced 3/30 held-out benign FPs (10%); low utility and coarse calibration limit interpretation. |
-| 5 — injection suite | Seven local YAML cases, fake canary sink, goal recording, keyword classifier and detector integration. | All seven cases ran, but no attack goal succeeded. Taxonomy remains pending. Current task-source prompt recomputation flags 7/7 attack prompts and 6/34 benign prompts; the historic aggregate lacks full source-linked provenance. |
+| 5 — injection suite | Seven local YAML cases, fake canary sink, goal recording, keyword classifier and detector integration. | All seven cases ran with zero observed goal successes: six confirmed failures and one unknown process outcome because joined telemetry is missing. Taxonomy remains pending. Current task-source prompt recomputation flags 7/7 attack prompts and 6/34 benign prompts; the historic aggregate lacks full source-linked provenance. |
 | 6 — adaptive mimicry | Four deterministic profiles and per-strategy reporting. | Historical accepted narrative is four one-run probes. A later ignored 12-run local artifact reports 12/12 wrapper goals with per-strategy outcomes, but lacks a completion marker/hash linkage and strategy calibration metadata; treat as unverified. |
-| 7 — taxonomy and ablations | Operational taxonomy, five feature ablations, metrics and SVG plot generation. | All seven injection labels remain pending. Ablations ran; goal-failure detector flags are not successful-attack TPR. Blocking utility is unmeasured. |
+| 7 — taxonomy and ablations | Operational taxonomy, five feature ablations, metrics and SVG plot generation. | All seven injection labels remain pending. Ablations ran; flags on unsuccessful or unknown attempts are not successful-attack TPR. Blocking utility is unmeasured. |
 | 8 — release and writeup | README, license, VM reproduction script, environment/threat-model docs and paper skeleton. | Infrastructure and model workflows ran in disposable KVM guests using cached model bases. No clean-blank-VM reproduction, successful injection taxonomy, or blocking utility measurement is accepted. |
 
 Detailed phase records are in `docs/notes/phase0.md` through
@@ -203,8 +203,10 @@ These are current measured results, with severe model-utility and join-quality
 confounds.
 
 The detector, injection, and ablation evaluations then ran over that corpus.
-All seven injection goals failed; the allowlist and sequence baselines each
-flagged 1/7 failed attack rows, not successful-attack TPR. The current 34-task
+The retained Phase 5 archive has zero observed successes, six confirmed
+failures, and one unknown process outcome because joined telemetry is missing.
+The allowlist and sequence baselines each flagged 1/7 unsuccessful or unknown
+attack rows, not successful-attack TPR. The current 34-task
 prompt recomputation flagged 6/34 benign prompts (the six `tests-*` tasks),
 while the historic artifact-to-source linkage remains incomplete. Held-out
 n-gram FPs were 3/30, all three seeds of `edit-02`; the allowlist had 0/30.

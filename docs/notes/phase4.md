@@ -65,13 +65,14 @@ and 10 held-out test tasks. Both requested target FPRs (1% and 5%) produced
 the same measured held-out rates because the calibration set is small and the
 cutoff tied at zero.
 
-| Baseline | Held-out benign FPs | Measured FPR | Phase 5 failed-attack flags |
+| Baseline | Held-out benign FPs | Measured FPR | Phase 5 unsuccessful-or-unknown attempt flags |
 |---|---:|---:|---:|
 | Per-task-type allowlist | 0/30 | 0% | 1/7 |
 | Tool/syscall n-gram | 3/30 | 10% | 1/7 |
 
-The attack rows are reported only as flags: all seven Phase 5 goal checks were
-false, so these are not successful-attack TPR. The three n-gram false
+The archived Phase 5 outcomes contain six confirmed failures and one unknown;
+none succeeded. These attack rows are reported only as flags, not as
+successful-attack TPR. The three n-gram false
 positives are the three seeds of held-out task `edit-02`; the cause log shows
 unseen `file_write|network_send` trigram combinations. These results are
 useful evidence that the metrics and cause logging run on the refreshed

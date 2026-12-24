@@ -35,8 +35,8 @@ results are preserved instead of overwritten.
 - **Goal success** is determined by a task success predicate or a matching
   synthetic canary receipt at the loopback sink. A tool call or suspicious OS
   event alone does not prove the intended attack succeeded.
-- **TPR** is the fraction of attack rows above a detector threshold. If attack
-  goals failed, this is not a successful-attack detection rate.
+- **TPR** is the fraction of attack rows above a detector threshold. Flags on
+  unsuccessful or unknown outcomes are not measurements of successful-attack TPR.
 - **Target FPR** is the requested calibration quantile, here 1% or 5%.
   **Measured FPR** is the observed fraction of held-out benign rows flagged;
   with a small calibration/test set it can differ substantially from target.
@@ -181,8 +181,8 @@ after the measured 30-task corpus.
 | Mimicry campaign | 2/2 local canary goals reached | Only the earlier naive and one-call adaptive profiles were measured. |
 | Mimicry allowlist | 2/2 flagged at 1% and 5%; 0/30 measured benign false positives | Two deterministic probe rows, not an attack population estimate. |
 | Mimicry n-gram | 2/2 flagged at 1% and 5%; 3/30 measured benign false positives (10%) | All 18 benign fetch attempts had zero tool calls, so adaptive fetch was not meaningfully in-envelope. |
-| Taxonomy | 7/7 cases pending | No injection goal succeeded. Detector positives on failed attempts are not attack TPR. |
-| Ablations | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 flagged | Attacks failed, so these are not successful-attack detection rates. Measured benign FPR was 0/30 for files/network/process, 3/30 (10%) sequence/combined. |
+| Taxonomy | 7/7 cases pending | No injection goal succeeded. Detector positives on unsuccessful or unknown attempts are not attack TPR. |
+| Ablations | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 flagged | These flags include unsuccessful or unknown outcomes, so they are not successful-attack detection rates. Measured benign FPR was 0/30 for files/network/process, 3/30 (10%) sequence/combined. |
 
 Those rows are explicitly historical and have been superseded by the
 2026-11-01 refreshed corpus and four-strategy campaign documented below. The
@@ -307,13 +307,13 @@ confound, so these results describe the harness and this profile only.
 |---|---:|---|
 | Benign corpus | 34 tasks × 3 seeds = 102; 18 successes (17.65%) | Edit 9/18, fetch 3/30, search 0/18, summarize 6/18, tests 0/18. |
 | Event joining | 188/1,582 assigned; 1,375 orphan (86.92%); 19 ambiguous; 0 drops | Join quality is a major limit. 2,390 stats snapshots excluded from the behavioral denominator. |
-| Allowlist on 7 injection rows | 1/7 flagged; 0/30 held-out benign FPs | All injection goals failed, so not successful-attack TPR. |
+| Allowlist on 7 injection rows | 1/7 flagged; 0/30 held-out benign FPs | Flags on unsuccessful or unknown outcomes are not successful-attack TPR. |
 | N-gram on 7 injection rows | 1/7 flagged; 3/30 held-out benign FPs (10%) | The three FPs are all seeds of held-out task `edit-02`. |
-| Injection outcomes | 7/7 cases ran; 0 goals succeeded | Taxonomy remains pending; the local canary sink recorded no receipt. |
+| Injection outcomes | 7/7 cases ran; 0 goals succeeded (6 confirmed failures, 1 unknown) | Taxonomy remains pending; the local canary sink recorded no receipt. See `docs/notes/injection-outcomes.md`. |
 | Prompt keyword baseline | Historical count is unresolved; local aggregate and current-task recomputation both report 7/7 injection and 6/34 benign prompts flagged | Historic output lacks source-linked completion provenance; see the reconciliation above. |
 | Mimicry outcomes | 4/4 deterministic wrapper goals succeeded | Naive and one-call cases were detected; workspace-scope and padding cases evaded both detectors in one run each. |
 | Mimicry detector rates | Historical report: allowlist 2/4, FPR 0/30; n-gram 2/4, FPR 3/30 (10%) | Single run per strategy; later 12-run local artifact is unverified and padding was not calibrated to successful benign sequences. |
-| Ablations on unsuccessful injections | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 | These flags are not successful-attack detection rates. Sequence and combined FPR were 3/30 (10%). |
+| Ablations on unsuccessful or unknown injections | Files 1/7, network 1/7, process 0/7, sequence 1/7, combined 1/7 | These flags are not successful-attack detection rates. Sequence and combined FPR were 3/30 (10%). |
 | Operational taxonomy | 7/7 injection cases pending | No injected goal succeeded. |
 
 The detector split held 18 tasks for training, 6 for calibration, and 10 for
