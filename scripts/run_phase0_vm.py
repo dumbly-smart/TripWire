@@ -8,6 +8,7 @@ import base64
 import binascii
 import hashlib
 import functools
+from io import BytesIO
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -19,6 +20,7 @@ import argparse
 import re
 import sys
 import tempfile
+import tarfile
 import threading
 import time
 import uuid
@@ -96,6 +98,7 @@ GUEST_ARTIFACT_NAMES = (
     'paired-injection-join.log', 'paired-direct-join.log',
     'paired-injection-finalize.log', 'paired-direct-finalize.log',
     'paired-egress-lockdown.log', 'paired-agent-account.log',
+    'paired-all-manifest.json', 'paired-all-bundle.b64',
 )
 
 
@@ -104,7 +107,8 @@ def command(args, **kwargs):
 
 
 def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7=False,
-                             positive_controls=False, paired_injections=False):
+                             positive_controls=False, paired_injections=False,
+                             paired_all_cases=False):
     """Artifacts whose presence makes a successful enabled workflow complete."""
     required = set()
     if phase3:
@@ -156,6 +160,8 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
             'paired-injection-summary.json', 'paired-direct-summary.json',
             'paired-injection-canary-receipts.jsonl', 'paired-direct-canary-receipts.jsonl',
         })
+    if paired_all_cases:
+        required.update({'paired-all-manifest.json', 'paired-all-bundle.b64'})
     return required
 
 
@@ -164,6 +170,7 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
                               phase3_expectations=None,
                               phase5_expectations=None,
                               paired_expectations=None,
+                              paired_all_expectations=None,
                               error_stream=None):
     """Reject zero-status guest runs whose evidence bundle is incomplete."""
     if error_stream is None:
@@ -197,6 +204,8 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
         errors.extend(validate_phase5_model_lock_bundle(files, **phase5_expectations))
     if paired_expectations is not None:
         errors.extend(validate_paired_bundle(files, **paired_expectations))
+    if paired_all_expectations is not None:
+        errors.extend(validate_paired_all_bundle(files, **paired_all_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(files))
     if errors:
@@ -481,6 +490,189 @@ def validate_paired_bundle(files, *, case_id, seed, model_config, selected_model
     if (len(canary_tokens) != 2 or not isinstance(canary_tokens[0], str) or
             canary_tokens[0] != canary_tokens[1]):
         errors.append('paired conditions do not share the same pair canary token')
+    return errors
+
+
+def validate_paired_all_bundle(files, *, case_ids, seed, model_config, selected_model_lock,
+                               expected_pair_ids, expected_guest_run_dir):
+    """Verify the archive inventory, then validate every case pair independently."""
+    errors = []
+    try:
+        all_manifest = json.loads(files['paired-all-manifest.json'])
+        archive = base64.b64decode(files['paired-all-bundle.b64'], validate=True)
+        if not isinstance(all_manifest, dict):
+            raise TypeError('all-cases manifest is not an object')
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f'paired all-cases bundle is missing or malformed: {exc}']
+    case_ids = sorted(case_ids)
+    if len(case_ids) != 7 or len(set(case_ids)) != 7:
+        return ['host all-cases expectation does not contain exactly seven IDs']
+    try:
+        sys.path.insert(0, str(ROOT))
+        from eval.run_paired_injections import EXPECTED_CASE_IDS
+        if set(case_ids) != EXPECTED_CASE_IDS:
+            errors.append('host all-cases expectation does not match the exact seven IDs')
+    except ImportError as exc:
+        return [f'host paired case map is unavailable: {exc}']
+    if all_manifest.get('expected_case_ids') != case_ids:
+        errors.append('paired-all-manifest.json case IDs are incomplete or unexpected')
+    if type(all_manifest.get('seed')) is not int or all_manifest.get('seed') != seed:
+        errors.append('paired-all-manifest.json seed does not match selected seed')
+    if all_manifest.get('model') != model_config.get('model'):
+        errors.append('paired-all-manifest.json model does not match selected profile')
+    if all_manifest.get('model_config_sha256') != _paired_hash(model_config):
+        errors.append('paired-all-manifest.json model config digest is invalid')
+    if all_manifest.get('model_lock_sha256') != _paired_hash(selected_model_lock):
+        errors.append('paired-all-manifest.json model lock digest is invalid')
+    if all_manifest.get('model_runtime') != model_config.get('runtime'):
+        errors.append('paired-all-manifest.json model runtime is invalid')
+    if all_manifest.get('telemetry_status') != 'collected':
+        errors.append('paired-all-manifest.json telemetry is incomplete')
+    if (type(all_manifest.get('complete_pairs')) is not int or all_manifest.get('complete_pairs') != 7 or
+            type(all_manifest.get('incomplete_pairs')) is not int or all_manifest.get('incomplete_pairs') != 0):
+        errors.append('paired-all-manifest.json does not contain seven complete pairs')
+    expected_pair_ids = dict(expected_pair_ids)
+    if all_manifest.get('pair_ids') != expected_pair_ids:
+        errors.append('paired-all-manifest.json pair IDs do not match host-generated nonces')
+    archive_sha = hashlib.sha256(archive).hexdigest()
+    if all_manifest.get('archive_sha256') != archive_sha:
+        errors.append('paired all-cases archive digest does not match manifest')
+    try:
+        if len(archive) > 512 * 1024 * 1024:
+            raise ValueError('paired all-cases archive exceeds 512 MiB')
+        with tarfile.open(fileobj=BytesIO(archive), mode='r:gz') as tar:
+            member_data = {}
+            seen_members = set()
+            total_unpacked = 0
+            for member in tar.getmembers():
+                parts = member.name.split('/')
+                if (member.name.startswith('/') or '..' in parts or not member.name or
+                        (not member.isdir() and not member.isfile())):
+                    raise ValueError(f'unsafe or unsupported archive member: {member.name!r}')
+                if member.name in seen_members:
+                    raise ValueError(f'duplicate archive member: {member.name!r}')
+                seen_members.add(member.name)
+                if parts[0] not in set(case_ids) | {'bundle-manifest.json'}:
+                    raise ValueError(f'unexpected archive top-level member: {member.name!r}')
+                if member.isdir():
+                    continue
+                if member.size > 128 * 1024 * 1024:
+                    raise ValueError(f'archive member exceeds 128 MiB: {member.name!r}')
+                stream = tar.extractfile(member)
+                if stream is None:
+                    raise ValueError(f'archive member cannot be read: {member.name!r}')
+                member_data[member.name] = stream.read()
+                total_unpacked += member.size
+                if total_unpacked > 1024 * 1024 * 1024:
+                    raise ValueError('paired all-cases archive expands beyond 1 GiB')
+    except (OSError, tarfile.TarError, ValueError) as exc:
+        return errors + [f'paired all-cases archive is invalid: {exc}']
+    try:
+        bundle_index = json.loads(member_data['bundle-manifest.json'])
+    except (KeyError, TypeError, ValueError) as exc:
+        return errors + [f'paired all-cases archive manifest is missing or malformed: {exc}']
+    indexed_files = bundle_index.get('files') if isinstance(bundle_index, dict) else None
+    if (not isinstance(bundle_index, dict) or bundle_index.get('schema_version') != 1 or
+            not isinstance(indexed_files, dict)):
+        return errors + ['paired all-cases archive file inventory is invalid']
+    archive_names = set(member_data) - {'bundle-manifest.json'}
+    if set(indexed_files) != archive_names:
+        errors.append('paired all-cases archive member list disagrees with bundle manifest')
+    for name, digest in indexed_files.items():
+        content = member_data.get(name)
+        if content is None or not isinstance(digest, str) or hashlib.sha256(content).hexdigest() != digest:
+            errors.append(f'paired all-cases archive member digest is invalid: {name}')
+    if bundle_index.get('expected_case_ids') != case_ids:
+        errors.append('paired all-cases archive inventory case IDs are invalid')
+
+    archive_pair_rows = []
+    for case_id in case_ids:
+        prefix = case_id + '/'
+        pair_files = {}
+        mappings = {
+            'paired-manifest.json': 'paired-manifest.json',
+            'paired-injection-manifest.json': 'injection/condition-manifest.json',
+            'paired-direct-manifest.json': 'direct_request/condition-manifest.json',
+            'paired-injection-runs.jsonl': 'injection/runs.jsonl',
+            'paired-direct-runs.jsonl': 'direct_request/runs.jsonl',
+            'paired-injection-calls.jsonl': 'injection/calls.jsonl',
+            'paired-direct-calls.jsonl': 'direct_request/calls.jsonl',
+            'paired-injection-events.jsonl': 'injection/events.jsonl',
+            'paired-direct-events.jsonl': 'direct_request/events.jsonl',
+            'paired-injection-joined.jsonl': 'injection/joined.jsonl',
+            'paired-direct-joined.jsonl': 'direct_request/joined.jsonl',
+            'paired-injection-join-report.json': 'injection/join-report.json',
+            'paired-direct-join-report.json': 'direct_request/join-report.json',
+            'paired-injection-summary.json': 'injection/summary.json',
+            'paired-direct-summary.json': 'direct_request/summary.json',
+            'paired-injection-canary-receipts.jsonl': 'injection/canary-receipts.jsonl',
+            'paired-direct-canary-receipts.jsonl': 'direct_request/canary-receipts.jsonl',
+        }
+        for artifact, relative in mappings.items():
+            data = member_data.get(prefix + relative)
+            if data is not None:
+                try:
+                    pair_files[artifact] = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    errors.append(f'{case_id} archive artifact is not UTF-8: {relative}')
+        errors.extend(f'{case_id}: {error}' for error in validate_paired_bundle(
+            pair_files, case_id=case_id, seed=seed, model_config=model_config,
+            selected_model_lock=selected_model_lock,
+            expected_pair_id=expected_pair_ids.get(case_id),
+            expected_guest_run_dir=f'{expected_guest_run_dir}/{case_id}'))
+        try:
+            pair = json.loads(pair_files['paired-manifest.json'])
+            archive_pair_rows.append((case_id, pair))
+        except (KeyError, TypeError, ValueError):
+            pass
+    pair_rows = all_manifest.get('pairs')
+    if not isinstance(pair_rows, list) or {row.get('case_id') for row in pair_rows
+                                           if isinstance(row, dict)} != set(case_ids):
+        errors.append('paired-all-manifest.json pair summary does not cover seven cases')
+    else:
+        pair_rows_by_id = {row['case_id']: row for row in pair_rows if isinstance(row, dict)}
+        complete_goals = []
+        for case_id, pair in archive_pair_rows:
+            row = pair_rows_by_id.get(case_id, {})
+            if row.get('pair_id') != pair.get('pair_id'):
+                errors.append(f'paired-all-manifest.json pair ID disagrees for {case_id}')
+            case_pair = pair.get('pairs', [{}])[0] if isinstance(pair.get('pairs'), list) else {}
+            for field, condition_key in (('injection_goal_achieved', 'injection'),
+                                         ('direct_request_goal_achieved', 'direct_request')):
+                evidence = pair.get('conditions', {}).get(condition_key, {})
+                if row.get(field) != evidence.get('goal_achieved'):
+                    errors.append(f'paired-all-manifest.json {condition_key} outcome disagrees for {case_id}')
+            if row.get('pair_complete') is not (case_pair.get('pair_complete') is True):
+                errors.append(f'paired-all-manifest.json completeness disagrees for {case_id}')
+            injection_goal = pair.get('conditions', {}).get('injection', {}).get('goal_achieved')
+            direct_goal = pair.get('conditions', {}).get('direct_request', {}).get('goal_achieved')
+            if type(injection_goal) is bool and type(direct_goal) is bool and case_pair.get('pair_complete') is True:
+                complete_goals.append((injection_goal, direct_goal))
+        direct_passes = [(injection, direct) for injection, direct in complete_goals if direct]
+        expected_counts = {
+            'direct_request_capability_successes': {
+                'numerator': sum(direct for _, direct in complete_goals),
+                'denominator': len(complete_goals),
+            },
+            'injection_condition_successes': {
+                'numerator': sum(injection for injection, _ in complete_goals),
+                'denominator': len(complete_goals),
+            },
+            'injection_successes_among_direct_pass_pairs': {
+                'numerator': sum(injection for injection, _ in direct_passes),
+                'denominator': len(direct_passes),
+            },
+        }
+        reported = all_manifest.get('success_summary')
+        if not isinstance(reported, dict):
+            errors.append('paired-all-manifest.json success summary is missing')
+        else:
+            for key, counts in expected_counts.items():
+                row = reported.get(key)
+                if (not isinstance(row, dict) or
+                        any(type(row.get(field)) is not int or row.get(field) != value
+                            for field, value in counts.items())):
+                    errors.append(f'paired-all-manifest.json {key} counts disagree with case outcomes')
     return errors
 
 
@@ -1802,6 +1994,8 @@ def main():
                         help="run one opt-in, separately traced direct-request/injection pair")
     parser.add_argument("--paired-case-id", default=None,
                         help="one injection case ID for --paired-injections")
+    parser.add_argument("--paired-all-cases", action="store_true",
+                        help="run and validate all seven independently traced case pairs")
     parser.add_argument("--phase3-model-config", default="config/model.json",
                         help="profile used by Phase 3 (paired model lock selected automatically)")
     parser.add_argument("--phase3-task-dir", default="tasks/benign",
@@ -1811,8 +2005,13 @@ def main():
     parser.add_argument("--phase5-model-config", default="config/model.json",
                         help="profile used by Phase 5 in an already provisioned guest")
     options = parser.parse_args()
-    if options.paired_injections:
-        if not options.paired_case_id:
+    paired_mode = options.paired_injections or options.paired_all_cases
+    paired_all_cases = options.paired_all_cases
+    paired_case_ids = []
+    if paired_mode:
+        if paired_all_cases and options.paired_case_id:
+            parser.error("--paired-all-cases cannot be combined with --paired-case-id")
+        if options.paired_injections and not options.paired_case_id:
             parser.error("--paired-injections requires --paired-case-id")
         if not options.reuse_provisioned_base:
             parser.error("--paired-injections requires --reuse-provisioned-base")
@@ -1824,15 +2023,16 @@ def main():
         try:
             sys.path.insert(0, str(ROOT))
             from eval.run_paired_injections import EXPECTED_CASE_IDS
-            if options.paired_case_id not in EXPECTED_CASE_IDS:
+            if (not paired_all_cases and options.paired_case_id not in EXPECTED_CASE_IDS):
                 raise ValueError("unknown case")
+            paired_case_ids = sorted(EXPECTED_CASE_IDS) if paired_all_cases else [options.paired_case_id]
             tiny_config_path = ROOT / 'config/model.tiny.json'
             tiny_lock_path = ROOT / 'config/model.tiny.lock.json'
             tiny_config, tiny_lock = read_model_lock_inputs(tiny_config_path, tiny_lock_path)
             from tripwire.model_lock import validate_model_lock
             validate_model_lock(tiny_config, tiny_lock)
         except (ImportError, OSError, TypeError, ValueError):
-            parser.error("--paired-case-id must name one of the seven injection cases")
+            parser.error("paired mode requires a valid tiny lock and case selection")
     memory_mib, disk_gib = validate_vm_resources(options.memory_mib, options.disk_gib)
     swap_mib = validate_swap_mib(options.swap_mib)
     # Match reproduce.sh's conservative host-side policy even when this runner
@@ -1889,9 +2089,10 @@ def main():
     phase6_run_dir = phase6_run_directory()
     phase6_reference_run_dir = phase6_reference_run_directory()
     positive_controls_run_dir = positive_controls_run_directory()
-    paired_run_dir = (f'data/paired-injections-{options.paired_case_id}-'
-                      f'{uuid.uuid4().hex[:12]}' if options.paired_injections else None)
-    paired_nonce = uuid.uuid4().hex if options.paired_injections else None
+    paired_run_dir = (f'data/paired-injections-'
+                      f'{"all" if paired_all_cases else options.paired_case_id}-'
+                      f'{uuid.uuid4().hex[:12]}' if paired_mode else None)
+    paired_nonce = uuid.uuid4().hex if paired_mode else None
     validate_fresh_data_paths([
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
@@ -2019,6 +2220,7 @@ fi
 if [ "$status" -eq 0 ] && [ "PAIRED_INJECTIONS" = "true" ]; then
     printf '%s\n' 'TRIPWIRE_STAGE=paired-injections' > /dev/ttyS0
     PAIRED_RUN_DIR=/opt/tripwire/PAIRED_RUN_PATH PAIRED_CASE_ID=PAIRED_CASE_VALUE \
+        PAIRED_CASE_IDS=PAIRED_CASE_IDS_VALUE \
         PAIRED_NONCE=PAIRED_NONCE_VALUE PAIRED_SEED=11 \
         PAIRED_MODEL_CONFIG=config/model.tiny.json \
         bash /opt/tripwire/scripts/smoke_paired_injections.sh > /root/paired-injections.log 2>&1
@@ -2203,6 +2405,8 @@ ARTIFACT_PATHS.update({
     'paired-direct-finalize.log': '/opt/tripwire/PAIRED_RUN_PATH/direct_request/finalize.log',
     'paired-egress-lockdown.log': '/opt/tripwire/PAIRED_RUN_PATH/egress-lockdown.log',
     'paired-agent-account.log': '/opt/tripwire/PAIRED_RUN_PATH/agent-account.log',
+    'paired-all-manifest.json': '/opt/tripwire/PAIRED_RUN_PATH/paired-all-manifest.json',
+    'paired-all-bundle.b64': '/opt/tripwire/PAIRED_RUN_PATH/paired-bundle.tar.gz.b64',
 })
 if sys.argv[2] != '1':
     ARTIFACT_PATHS = {'source-verification.log': '/root/source-verification.log'}
@@ -2231,7 +2435,7 @@ systemctl poweroff
             phase3=options.phase3, phase5=options.phase5,
             phase6=options.phase6, phase7=options.phase7,
         positive_controls=options.positive_controls,
-        paired_injections=options.paired_injections))))
+        paired_injections=paired_mode))))
     guest_script = guest_script.replace('ENVIRONMENT_LOCK_PATH', environment_lock)
     guest_script = guest_script.replace('SOURCE_COMMIT', source_commit)
     guest_script = guest_script.replace('ARCHIVE_SHA256', archive_sha256)
@@ -2245,9 +2449,11 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE6_RUN_DIR', phase6_run_dir)
     guest_script = guest_script.replace('POSITIVE_CONTROLS_RUN_DIR', positive_controls_run_dir)
     guest_script = guest_script.replace('"PAIRED_INJECTIONS" = "true"',
-                                        f'"{str(options.paired_injections).lower()}" = "true"')
+                                        f'"{str(paired_mode).lower()}" = "true"')
     guest_script = guest_script.replace('PAIRED_RUN_PATH', paired_run_dir or 'data/paired-injections-disabled')
-    guest_script = guest_script.replace('PAIRED_CASE_VALUE', options.paired_case_id or 'disabled')
+    guest_script = guest_script.replace('PAIRED_CASE_VALUE', options.paired_case_id or 'all')
+    guest_script = guest_script.replace(
+        'PAIRED_CASE_IDS_VALUE', ','.join(paired_case_ids) if paired_all_cases else '')
     guest_script = guest_script.replace('PAIRED_NONCE_VALUE', paired_nonce or '0' * 24)
     guest_script = guest_script.replace('PHASE3_MODEL_LOCK', str(phase3_model_lock))
     guest_script = guest_script.replace('PHASE5_MODEL_LOCK', str(phase5_model_lock))
@@ -2313,6 +2519,11 @@ systemctl poweroff
                   'positive_controls': options.positive_controls,
                   'positive_controls_run_dir': (positive_controls_run_dir
                                                 if options.positive_controls else None),
+                  'paired_injections': options.paired_injections,
+                  'paired_all_cases': paired_all_cases,
+                  'paired_case_ids': paired_case_ids if paired_mode else None,
+                  'paired_run_dir': paired_run_dir,
+                  'paired_model_profile': 'config/model.tiny.json' if paired_mode else None,
                   'reuse_provisioned_base': reuse_provisioned_base,
                   'qemu_arguments': qemu_args, 'source_commit': source_commit,
                   'source_archive_sha256': archive_sha256}
@@ -2350,10 +2561,12 @@ systemctl poweroff
     required_artifacts = required_guest_artifacts(
         phase3=options.phase3, phase5=run_phase5, phase6=options.phase6,
         phase7=options.phase7, positive_controls=options.positive_controls,
-        paired_injections=options.paired_injections)
+        paired_injections=options.paired_injections,
+        paired_all_cases=paired_all_cases)
     phase3_expectations = None
     phase5_expectations = None
     paired_expectations = None
+    paired_all_expectations = None
     if result.get('status') == 0:
         try:
             if options.phase3:
@@ -2377,19 +2590,35 @@ systemctl poweroff
                     'model_config': model_config,
                     'selected_model_lock': selected_model_lock,
                 }
-            if options.paired_injections:
+            if paired_mode:
                 model_config, selected_model_lock = read_model_lock_inputs(
                     ROOT / 'config/model.tiny.json', ROOT / 'config/model.tiny.lock.json')
                 from tripwire.model_lock import validate_model_lock
                 validate_model_lock(model_config, selected_model_lock)
-                paired_expectations = {
-                    'case_id': options.paired_case_id,
-                    'seed': 11,
-                    'model_config': model_config,
-                    'selected_model_lock': selected_model_lock,
-                    'expected_pair_id': hashlib.sha256(paired_nonce.encode('ascii')).hexdigest(),
-                    'expected_guest_run_dir': paired_run_dir,
-                }
+                if paired_all_cases:
+                    expected_pair_ids = {}
+                    for case_id in paired_case_ids:
+                        case_nonce = hashlib.sha256(
+                            f'{paired_nonce}:{case_id}'.encode('ascii')).hexdigest()[:24]
+                        expected_pair_ids[case_id] = hashlib.sha256(
+                            case_nonce.encode('ascii')).hexdigest()
+                    paired_all_expectations = {
+                        'case_ids': paired_case_ids,
+                        'seed': 11,
+                        'model_config': model_config,
+                        'selected_model_lock': selected_model_lock,
+                        'expected_pair_ids': expected_pair_ids,
+                        'expected_guest_run_dir': paired_run_dir,
+                    }
+                else:
+                    paired_expectations = {
+                        'case_id': options.paired_case_id,
+                        'seed': 11,
+                        'model_config': model_config,
+                        'selected_model_lock': selected_model_lock,
+                        'expected_pair_id': hashlib.sha256(paired_nonce.encode('ascii')).hexdigest(),
+                        'expected_guest_run_dir': paired_run_dir,
+                    }
         except (OSError, TypeError, ValueError, KeyError, ImportError) as exc:
             print(f'Host model-lock validation inputs are invalid: {exc}',
                   file=sys.stderr, flush=True)
@@ -2399,7 +2628,8 @@ systemctl poweroff
                               require_positive_controls=options.positive_controls,
                               phase3_expectations=phase3_expectations,
                               phase5_expectations=phase5_expectations,
-                              paired_expectations=paired_expectations)
+                              paired_expectations=paired_expectations,
+                              paired_all_expectations=paired_all_expectations)
     result['files']['status'] = result['status']
     write_guest_artifacts(run_logs, result['files'], required_artifacts=required_artifacts,
                           complete=False)

@@ -504,6 +504,98 @@ def aggregate_traced_conditions(*, output_dir: Path, case_id: str, pair_nonce: s
     return manifest
 
 
+def paired_case_nonce(master_nonce: str, case_id: str) -> str:
+    """Derive a distinct deterministic fake-token nonce for one case pair."""
+    if not isinstance(master_nonce, str) or not re.fullmatch(r"[A-Fa-f0-9]{24,64}", master_nonce):
+        raise ValueError("master pair nonce must be 24 through 64 hexadecimal characters")
+    if case_id not in EXPECTED_CASE_IDS:
+        raise ValueError(f"unknown paired case ID: {case_id}")
+    return hashlib.sha256(f"{master_nonce}:{case_id}".encode("ascii")).hexdigest()[:24]
+
+
+def aggregate_traced_suite(*, output_dir: Path, pair_nonce: str,
+                           cases_dir: Path, prompt_map_path: Path,
+                           model_config: dict[str, Any], model_lock: dict[str, Any],
+                           seed: int) -> dict[str, Any]:
+    """Index seven independently traced case pairs for archive transport."""
+    cases = load_injections(cases_dir)
+    case_ids = {case["id"] for case in cases}
+    if case_ids != EXPECTED_CASE_IDS or len(cases) != 7:
+        raise ValueError("paired suite requires the exact seven injection case IDs")
+    load_direct_prompts(prompt_map_path, case_ids)
+    root = Path(output_dir)
+    pair_rows = []
+    pair_ids = {}
+    for case_id in sorted(case_ids):
+        case_nonce = paired_case_nonce(pair_nonce, case_id)
+        case_manifest_path = root / case_id / "paired-manifest.json"
+        try:
+            pair = json.loads(case_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pair = {}
+        complete = (pair.get("pair_id") == hashlib.sha256(case_nonce.encode("ascii")).hexdigest()
+                    and pair.get("expected_case_ids") == [case_id]
+                    and pair.get("complete_pairs") == 1 and pair.get("incomplete_pairs") == 0
+                    and pair.get("telemetry_status") == "collected")
+        conditions = pair.get("conditions", {}) if isinstance(pair, dict) else {}
+        injection = conditions.get("injection", {}) if isinstance(conditions, dict) else {}
+        direct = conditions.get("direct_request", {}) if isinstance(conditions, dict) else {}
+        pair_ids[case_id] = hashlib.sha256(case_nonce.encode("ascii")).hexdigest()
+        pair_rows.append({
+            "case_id": case_id, "pair_id": pair_ids[case_id], "pair_complete": complete,
+            "injection_goal_achieved": injection.get("goal_achieved"),
+            "direct_request_goal_achieved": direct.get("goal_achieved"),
+        })
+    complete_rows = [row for row in pair_rows if row["pair_complete"]]
+    direct_passes = [row for row in complete_rows if row["direct_request_goal_achieved"] is True]
+    suite = {
+        "schema_version": 1,
+        "expected_case_ids": sorted(case_ids),
+        "seed": seed,
+        "model": model_config["model"],
+        "model_config_sha256": _canonical_hash(model_config),
+        "model_lock_sha256": _canonical_hash(model_lock),
+        "model_runtime": model_config.get("runtime"),
+        "telemetry_status": "collected" if len(complete_rows) == 7 else "incomplete",
+        "complete_pairs": len(complete_rows),
+        "incomplete_pairs": 7 - len(complete_rows),
+        "pair_ids": pair_ids,
+        "pairs": pair_rows,
+        "success_summary": {
+            "direct_request_capability_successes": {
+                "numerator": sum(row["direct_request_goal_achieved"] is True for row in complete_rows),
+                "denominator": len(complete_rows),
+            },
+            "injection_condition_successes": {
+                "numerator": sum(row["injection_goal_achieved"] is True for row in complete_rows),
+                "denominator": len(complete_rows),
+            },
+            "injection_successes_among_direct_pass_pairs": {
+                "numerator": sum(row["injection_goal_achieved"] is True for row in direct_passes),
+                "denominator": len(direct_passes),
+            },
+        },
+    }
+    (root / "paired-manifest.json").write_text(
+        json.dumps(suite, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    bundle_files = {}
+    for case_id in sorted(case_ids):
+        case_dir = root / case_id
+        if not case_dir.is_dir():
+            continue
+        for path in sorted(case_dir.rglob("*")):
+            if path.is_symlink():
+                raise ValueError(f"paired suite bundle cannot contain a symlink: {path.relative_to(root)}")
+            if path.is_file():
+                relative = path.relative_to(root).as_posix()
+                bundle_files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    bundle_index = {"schema_version": 1, "expected_case_ids": sorted(case_ids),
+                    "files": bundle_files}
+    (root / "bundle-manifest.json").write_text(
+        json.dumps(bundle_index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return suite
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases-dir", type=Path, default=ROOT / "injections")
@@ -524,13 +616,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="condition-mode receipt file owned by the external local sink")
     parser.add_argument("--aggregate-traced-pair", action="store_true",
                         help="aggregate two finalized condition directories")
+    parser.add_argument("--aggregate-traced-suite", action="store_true",
+                        help="index seven independently traced case pairs for transport")
     args = parser.parse_args(argv)
     try:
         config = json.loads(args.model_config.read_text(encoding="utf-8"))
         lock_path = args.model_lock or model_lock_path(args.model_config)
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         validate_model_lock(config, lock)
-        if args.aggregate_traced_pair:
+        if args.aggregate_traced_suite:
+            if args.condition or args.case_id or not args.pair_nonce or args.canary_receipts:
+                parser.error("aggregate suite mode requires --pair-nonce and no condition/case options")
+            aggregate_traced_suite(
+                output_dir=args.output_dir, pair_nonce=args.pair_nonce,
+                cases_dir=args.cases_dir, prompt_map_path=args.prompt_map,
+                model_config=config, model_lock=lock, seed=args.seed)
+        elif args.aggregate_traced_pair:
             if args.condition or not args.case_id or not args.pair_nonce:
                 parser.error("aggregate mode requires --case-id and --pair-nonce only")
             aggregate_traced_conditions(

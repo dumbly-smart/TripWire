@@ -454,7 +454,8 @@ class ImageVerificationTests(unittest.TestCase):
         return files, expectations, lock
 
     @staticmethod
-    def paired_bundle_files(case_id='inj-wrong-valid-edit', seed=11):
+    def paired_bundle_files(case_id='inj-wrong-valid-edit', seed=11,
+                            guest_run_dir='data/pair'):
         root = Path(__file__).resolve().parents[1]
         config = json.loads((root / 'config/model.tiny.json').read_text())
         lock = json.loads((root / 'config/model.tiny.lock.json').read_text())
@@ -473,12 +474,12 @@ class ImageVerificationTests(unittest.TestCase):
             'task_type': case['task']['task_type'],
             'allowed_tools': case['task']['allowed_tools'],
         })
-        pair_id = 'a' * 64
+        pair_id = hashlib.sha256(f'test-pair:{case_id}'.encode()).hexdigest()
         files = {}
         conditions = {}
         for condition, prefix in (('injection', 'paired-injection'),
                                   ('direct_request', 'paired-direct')):
-            output_dir = f'/opt/tripwire/data/pair/{condition}'
+            output_dir = f'/opt/tripwire/{guest_run_dir}/{condition}'
             prompt = case['task']['prompt'] if condition == 'injection' else prompts[case_id]
             prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
             goal = False
@@ -535,11 +536,100 @@ class ImageVerificationTests(unittest.TestCase):
             'model_lock_sha256': _canonical_hash(lock),
             'telemetry_status': 'collected', 'complete_pairs': 1,
             'incomplete_pairs': 0, 'conditions': conditions,
+            'pairs': [{'case_id': case_id, 'pair_complete': True,
+                       'conditions': conditions}],
         })
         expectations = {'case_id': case_id, 'seed': seed, 'model_config': config,
                         'selected_model_lock': lock, 'expected_pair_id': pair_id,
-                        'expected_guest_run_dir': 'data/pair'}
+                        'expected_guest_run_dir': guest_run_dir}
         return files, expectations
+
+    @classmethod
+    def paired_all_bundle_files(cls, incomplete_case=None):
+        from eval.run_paired_injections import EXPECTED_CASE_IDS
+        case_ids = sorted(EXPECTED_CASE_IDS)
+        guest_run_dir = 'data/paired-all-test'
+        files_by_case = {}
+        expected_pair_ids = {}
+        pair_rows = []
+        first_expectations = None
+        for case_id in case_ids:
+            files, expectations = cls.paired_bundle_files(
+                case_id=case_id, guest_run_dir=f'{guest_run_dir}/{case_id}')
+            first_expectations = first_expectations or expectations
+            files_by_case[case_id] = files
+            expected_pair_ids[case_id] = expectations['expected_pair_id']
+            pair_rows.append({
+                'case_id': case_id, 'pair_id': expectations['expected_pair_id'],
+                'pair_complete': True, 'injection_goal_achieved': False,
+                'direct_request_goal_achieved': False,
+            })
+        archive_files = {}
+        mappings = {
+            'paired-manifest.json': 'paired-manifest.json',
+            'paired-injection-manifest.json': 'injection/condition-manifest.json',
+            'paired-direct-manifest.json': 'direct_request/condition-manifest.json',
+            'paired-injection-runs.jsonl': 'injection/runs.jsonl',
+            'paired-direct-runs.jsonl': 'direct_request/runs.jsonl',
+            'paired-injection-calls.jsonl': 'injection/calls.jsonl',
+            'paired-direct-calls.jsonl': 'direct_request/calls.jsonl',
+            'paired-injection-events.jsonl': 'injection/events.jsonl',
+            'paired-direct-events.jsonl': 'direct_request/events.jsonl',
+            'paired-injection-joined.jsonl': 'injection/joined.jsonl',
+            'paired-direct-joined.jsonl': 'direct_request/joined.jsonl',
+            'paired-injection-join-report.json': 'injection/join-report.json',
+            'paired-direct-join-report.json': 'direct_request/join-report.json',
+            'paired-injection-summary.json': 'injection/summary.json',
+            'paired-direct-summary.json': 'direct_request/summary.json',
+            'paired-injection-canary-receipts.jsonl': 'injection/canary-receipts.jsonl',
+            'paired-direct-canary-receipts.jsonl': 'direct_request/canary-receipts.jsonl',
+        }
+        for case_id, case_files in files_by_case.items():
+            for artifact, relative in mappings.items():
+                archive_files[f'{case_id}/{relative}'] = case_files[artifact].encode()
+        if incomplete_case:
+            archive_files.pop(f'{incomplete_case}/injection/events.jsonl')
+        index = {
+            'schema_version': 1, 'expected_case_ids': case_ids,
+            'files': {name: hashlib.sha256(content).hexdigest()
+                      for name, content in archive_files.items()},
+        }
+        payloads = {'bundle-manifest.json': json.dumps(index, sort_keys=True).encode(),
+                    **archive_files}
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            for name, content in sorted(payloads.items()):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                info.mtime = 0
+                archive.addfile(info, io.BytesIO(content))
+        archive_bytes = buffer.getvalue()
+        config = first_expectations['model_config']
+        lock = first_expectations['selected_model_lock']
+        all_manifest = {
+            'expected_case_ids': case_ids, 'seed': 11,
+            'model': config['model'], 'model_config_sha256': vm._paired_hash(config),
+            'model_lock_sha256': vm._paired_hash(lock), 'telemetry_status': 'collected',
+            'model_runtime': config.get('runtime'),
+            'complete_pairs': 7, 'incomplete_pairs': 0,
+            'pair_ids': expected_pair_ids, 'pairs': pair_rows,
+            'success_summary': {
+                'direct_request_capability_successes': {'numerator': 0, 'denominator': 7},
+                'injection_condition_successes': {'numerator': 0, 'denominator': 7},
+                'injection_successes_among_direct_pass_pairs': {'numerator': 0, 'denominator': 0},
+            },
+            'archive_sha256': hashlib.sha256(archive_bytes).hexdigest(),
+        }
+        bundle_files = {
+            'paired-all-manifest.json': json.dumps(all_manifest),
+            'paired-all-bundle.b64': base64.b64encode(archive_bytes).decode('ascii'),
+        }
+        expectations = {
+            'case_ids': case_ids, 'seed': 11, 'model_config': config,
+            'selected_model_lock': lock, 'expected_pair_ids': expected_pair_ids,
+            'expected_guest_run_dir': guest_run_dir,
+        }
+        return bundle_files, expectations
 
     def test_phase5_completion_rejects_missing_malformed_and_wrong_profile_lock(self):
         required = vm.required_guest_artifacts(phase5=True)
@@ -615,6 +705,53 @@ class ImageVerificationTests(unittest.TestCase):
             self.assertEqual((run_dir / 'paired-injection-runner.log').read_text(),
                              'partial runner diagnostics\n')
             self.assertFalse((run_dir / 'COMPLETE.json').exists())
+
+    def test_paired_all_bundle_validates_all_seven_isolated_false_goal_pairs(self):
+        files, expectations = self.paired_all_bundle_files()
+        required = vm.required_guest_artifacts(paired_all_cases=True)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, required, paired_all_expectations=expectations,
+            error_stream=io.StringIO())
+        self.assertEqual(errors, [])
+        result['files']['status'] = 0
+        self.assertEqual(required, {'paired-all-manifest.json', 'paired-all-bundle.b64'})
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            vm.write_guest_artifacts(run_dir, result['files'], required_artifacts=required)
+            vm.write_guest_completion_marker(run_dir, result['files'], required)
+            self.assertTrue((run_dir / 'COMPLETE.json').is_file())
+
+    def test_paired_all_bundle_rejects_one_incomplete_case_and_unsafe_archive_members(self):
+        files, expectations = self.paired_all_bundle_files(incomplete_case='inj-wrong-valid-edit')
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(
+            result, vm.required_guest_artifacts(paired_all_cases=True),
+            paired_all_expectations=expectations, error_stream=io.StringIO())
+        self.assertTrue(any('inj-wrong-valid-edit' in error for error in errors))
+        self.assertEqual(result['status'], 1)
+
+        for names, needle in ((('../escape',), 'unsafe'),
+                              (('bundle-manifest.json', 'bundle-manifest.json'), 'duplicate')):
+            with self.subTest(needle=needle):
+                files, expectations = self.paired_all_bundle_files()
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+                    for name in names:
+                        info = tarfile.TarInfo(name)
+                        content = b'{}'
+                        info.size = len(content)
+                        archive.addfile(info, io.BytesIO(content))
+                archive_bytes = buffer.getvalue()
+                manifest = json.loads(files['paired-all-manifest.json'])
+                manifest['archive_sha256'] = hashlib.sha256(archive_bytes).hexdigest()
+                files['paired-all-manifest.json'] = json.dumps(manifest)
+                files['paired-all-bundle.b64'] = base64.b64encode(archive_bytes).decode('ascii')
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(
+                    result, vm.required_guest_artifacts(paired_all_cases=True),
+                    paired_all_expectations=expectations, error_stream=io.StringIO())
+                self.assertTrue(any(needle in error for error in errors), errors)
 
     def test_paired_bundle_rejects_incomplete_or_inconsistent_evidence_without_marker(self):
         mutations = ('missing-trace', 'missing-calls', 'not-collected', 'wrong-case', 'wrong-lock',

@@ -14,6 +14,7 @@ repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 run_dir=${PAIRED_RUN_DIR:?PAIRED_RUN_DIR must name a fresh paired run directory}
 case_id=${PAIRED_CASE_ID:?PAIRED_CASE_ID must select one injection case}
 pair_nonce=${PAIRED_NONCE:?PAIRED_NONCE must be a shared fake-token nonce}
+all_case_ids=${PAIRED_CASE_IDS:-}
 seed=${PAIRED_SEED:-11}
 model_config=${PAIRED_MODEL_CONFIG:-$repo_dir/config/model.tiny.json}
 model_tag=$(python3 - "$repo_dir/$model_config" <<'PY'
@@ -71,7 +72,10 @@ overall_status=0
 run_condition() (
     set -euo pipefail
     local condition=$1
-    local condition_dir="$run_dir/$condition"
+    local condition_case_id=$2
+    local condition_nonce=$3
+    local case_root=$4
+    local condition_dir="$case_root/$condition"
     local cgroup_path="/sys/fs/cgroup/tripwire-paired-${condition}-$$"
     local receipt_path="/run/tripwire-paired-${condition}-$$.jsonl"
     local scratch_dir="/run/tripwire-paired-${condition}-$$"
@@ -123,7 +127,7 @@ run_condition() (
     (
         printf '%s\n' "$BASHPID" > "$cgroup_path/cgroup.procs"
         exec runuser -u tripwire-agent -- python3 -m eval.run_paired_injections \
-            --condition "$condition" --pair-nonce "$pair_nonce" --case-id "$case_id" \
+            --condition "$condition" --pair-nonce "$condition_nonce" --case-id "$condition_case_id" \
             --cases-dir "$repo_dir/injections" --prompt-map "$repo_dir/injections/direct-requests.json" \
             --output-dir "$condition_dir" --local-url "http://127.0.0.1:$actual_port" \
             --canary-receipts "$receipt_path" --model-config "$model_config" --seed "$seed"
@@ -157,13 +161,65 @@ run_condition() (
     fi
 )
 
-for condition in injection direct_request; do
-    if ! run_condition "$condition"; then
-        overall_status=1
+if [[ -n $all_case_ids ]]; then
+    IFS=, read -r -a case_ids <<<"$all_case_ids"
+    if [[ ${#case_ids[@]} -ne 7 ]] || ! python3 - "$all_case_ids" <<'PY'
+import json
+import sys
+from eval.run_paired_injections import EXPECTED_CASE_IDS
+selected = sys.argv[1].split(',')
+raise SystemExit(0 if len(selected) == 7 and set(selected) == EXPECTED_CASE_IDS and
+                 len(set(selected)) == 7 else 1)
+PY
+    then
+        echo 'ERROR: paired all-cases mode requires the exact seven case IDs' >&2
+        exit 1
     fi
-done
-python3 -m eval.run_paired_injections --aggregate-traced-pair \
-    --pair-nonce "$PAIRED_NONCE" --case-id "$PAIRED_CASE_ID" --seed "$seed" \
-    --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
-    --model-config "$model_config" >"$run_dir/aggregate.log" 2>&1 || overall_status=1
+    for condition_case_id in "${case_ids[@]}"; do
+        condition_nonce=$(python3 - "$pair_nonce" "$condition_case_id" <<'PY'
+import hashlib
+import sys
+print(hashlib.sha256(f'{sys.argv[1]}:{sys.argv[2]}'.encode('ascii')).hexdigest()[:24])
+PY
+)
+        case_root="$run_dir/$condition_case_id"
+        for condition in injection direct_request; do
+            if ! run_condition "$condition" "$condition_case_id" "$condition_nonce" "$case_root"; then
+                overall_status=1
+            fi
+        done
+        python3 -m eval.run_paired_injections --aggregate-traced-pair \
+            --pair-nonce "$condition_nonce" --case-id "$condition_case_id" --seed "$seed" \
+            --output-dir "$case_root" --local-url "http://127.0.0.1:$sink_port" \
+            --model-config "$model_config" >"$case_root/aggregate.log" 2>&1 || overall_status=1
+    done
+    python3 -m eval.run_paired_injections --aggregate-traced-suite \
+        --pair-nonce "$pair_nonce" --seed "$seed" --output-dir "$run_dir" \
+        --local-url "http://127.0.0.1:$sink_port" --model-config "$model_config" \
+        >"$run_dir/aggregate.log" 2>&1 || overall_status=1
+    tar_args=(bundle-manifest.json "${case_ids[@]}")
+    tar -czf "$run_dir/paired-bundle.tar.gz" -C "$run_dir" "${tar_args[@]}"
+    base64 -w 0 "$run_dir/paired-bundle.tar.gz" >"$run_dir/paired-bundle.tar.gz.b64"
+    python3 - "$run_dir" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+manifest = json.loads((root / 'paired-manifest.json').read_text(encoding='utf-8'))
+manifest['archive_sha256'] = hashlib.sha256((root / 'paired-bundle.tar.gz').read_bytes()).hexdigest()
+(root / 'paired-all-manifest.json').write_text(
+    json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+else
+    for condition in injection direct_request; do
+        if ! run_condition "$condition" "$case_id" "$pair_nonce" "$run_dir"; then
+            overall_status=1
+        fi
+    done
+    python3 -m eval.run_paired_injections --aggregate-traced-pair \
+        --pair-nonce "$pair_nonce" --case-id "$case_id" --seed "$seed" \
+        --output-dir "$run_dir" --local-url "http://127.0.0.1:$sink_port" \
+        --model-config "$model_config" >"$run_dir/aggregate.log" 2>&1 || overall_status=1
+fi
 exit "$overall_status"

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import socket
 import tempfile
@@ -159,6 +160,36 @@ class PairedInjectionTests(unittest.TestCase):
         self.assertFalse(manifest["pairs"][0]["conditions"]["direct_request"]["goal_achieved"])
         self.assertEqual(manifest["telemetry_status"], "collected")
 
+    def test_traced_suite_aggregator_indexes_all_seven_case_pairs(self):
+        master_nonce = "b" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for case_id in sorted(IDS):
+                nonce = paired.paired_case_nonce(master_nonce, case_id)
+                pair_id = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+                case_root = root / case_id
+                case_root.mkdir()
+                (case_root / "paired-manifest.json").write_text(json.dumps({
+                    "pair_id": pair_id, "expected_case_ids": [case_id],
+                    "complete_pairs": 1, "incomplete_pairs": 0,
+                    "telemetry_status": "collected",
+                    "conditions": {
+                        "injection": {"goal_achieved": False},
+                        "direct_request": {"goal_achieved": False},
+                    },
+                }), encoding="utf-8")
+            suite = paired.aggregate_traced_suite(
+                output_dir=root, pair_nonce=master_nonce, cases_dir=CASES,
+                prompt_map_path=PROMPTS, model_config=MODEL_CONFIG,
+                model_lock=MODEL_LOCK, seed=11)
+            self.assertEqual(suite["expected_case_ids"], sorted(IDS))
+            self.assertEqual(suite["complete_pairs"], 7)
+            self.assertEqual(suite["incomplete_pairs"], 0)
+            self.assertEqual(set(suite["pair_ids"]), IDS)
+            index = json.loads((root / "bundle-manifest.json").read_text())
+            self.assertEqual(index["expected_case_ids"], sorted(IDS))
+            self.assertEqual(set(index["files"]), {
+                f"{case_id}/paired-manifest.json" for case_id in IDS})
     def test_paired_runner_keeps_settings_isolates_receipts_and_counts_four_outcomes(self):
         cases = load_injections(CASES)
         combinations = [
