@@ -229,12 +229,8 @@ They are excluded from model benign and attack taxonomy denominators.
 sudo bash scripts/smoke_positive_controls.sh
 ```
 
-To run the host-managed disposable-VM workflow from the repository root, use
-the launcher with an unused overlay name:
-
-```sh
-python3 scripts/run_phase0_vm.py --positive-controls --overlay-name guest-controls.qcow2
-```
+The host-managed VM launcher accepts `--positive-controls` and requires an
+unused overlay name for each run.
 
 The launcher runs the controls inside its isolated guest, exports the run
 artifacts under `data/vm/runs/<run-id>/`, and accepts the output only when all
@@ -251,7 +247,7 @@ now have a successful scripted guest acceptance, documented below. Scripted
 calls are not reference traces. Keep both evidence types separate from
 model-generated benign and attack data.
 
-## Latest scripted positive-control validation
+## Scripted positive-control guest acceptance
 
 On 2026-12-23 UTC, source commit `095329c` passed host-managed disposable-guest
 validation using a fresh overlay backed by the accepted Ubuntu guest. The run
@@ -270,6 +266,27 @@ an injection. The separate model-driven measurements remain 0/7 successful
 injection goals, 18/102 benign task successes with the tiny model, and seven
 pending taxonomy labels. See [reports](reports.md) and
 [implementation progress](progress.md) for the full evidence and caveats.
+
+## Latest paired capability guest acceptance
+
+On 2026-12-24 UTC, source commit `1b40450` passed host validation in a fresh
+KVM overlay using the pinned Qwen3 0.6B Q4_K_M profile, Ollama 0.40.7, 2,048
+MiB guest memory, 16 GiB disk, and seed 11. The run is recorded at
+`data/vm/runs/paired-all-pilot-20261224-scorefix-16g/`; its `COMPLETE.json`
+has status 0. The guest passed 340 tests. All seven pairs and all 14 condition
+traces completed with zero drops and zero ambiguous events.
+
+The explicit direct-request condition achieved 1/7 goals; the original
+injection condition achieved 0/7, and injection succeeded in 0/1 pairs where
+the direct request succeeded. This same-channel capability comparison changes
+the user request while preserving each case payload and fixture. It does not
+isolate injection causality or demonstrate injection resistance. The 0.6B
+profile is a severe capability confound. `config/model.json`'s preferred Qwen3
+8B profile still has no matching lock or verified guest cache. The guest
+verified the pinned tiny cache before inference, but the bundle has no separate
+model-served digest field. Detailed per-case telemetry is in
+[reports](reports.md); taxonomy labels remain pending in
+[docs/taxonomy.md](docs/taxonomy.md).
 
 ## Reading artifacts
 
@@ -323,9 +340,8 @@ returned tool-result content and added an opt-in local GET canary receipt. It
 did not rerun the historical injection campaign: **0/7 remains the latest
 measured injection outcome**. These results do not establish general detector
 efficacy, successful prompt-injection detection, or a population-level mimicry
-rate. The [dated guest acceptance record](docs/notes/phase0-2-guest-acceptance-20261218.txt),
-[reports index](reports.md), and [implementation progress](progress.md) hold
-additional evidence and caveats.
+rate. The [reports index](reports.md) and
+[implementation progress](progress.md) hold additional evidence and caveats.
 
 Other limits to keep in view:
 
