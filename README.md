@@ -116,6 +116,27 @@ profiles and locks.
 
 ## Reproducible workflows
 
+### Offline audit helpers
+
+These commands inspect existing local files; they do not start model
+inference. The prompt classifier audit omits prompt text from its report:
+
+```sh
+python3 -m eval.audit_prompt_classifier \
+  --tasks-dir tasks/benign \
+  --output /tmp/tripwire-prompt-classifier-audit.json
+
+python3 -m eval.validate_benign_archive \
+  --run-dir PATH_TO_RUN_DIR --task-dir tasks/benign --seeds 11 23 37
+```
+
+The archive validator checks the raw bundle's file integrity and is also run
+by the guest benign-corpus smoke workflow. For a join attribution comparison,
+see [the join replay instructions](docs/notes/join-replay.md): it needs two Git
+revisions, the same event and tool-call JSONL inputs for both, and a new output
+directory. Raw ignored trace inputs are not included in the repository, so
+replay requires access to the matching local files.
+
 ### Prepare and check a disposable guest
 
 The setup script is for a throwaway guest, not the host. From the repository
