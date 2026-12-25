@@ -1204,6 +1204,13 @@ def validate_phase7_evaluation_bundle(files):
                 if (split_sets[0] & split_sets[1] or split_sets[0] & split_sets[2] or
                         split_sets[1] & split_sets[2]):
                     errors.append('phase7-detector-results.json task ID splits overlap')
+                declared_counts = detector_report.get('split_task_counts')
+                if (not isinstance(declared_counts, dict) or
+                        set(declared_counts) != {'train', 'calibration', 'test'} or
+                        any(type(declared_counts.get(split)) is not int or
+                            declared_counts.get(split) != len(split_sets[index])
+                            for index, split in enumerate(('train', 'calibration', 'test')))):
+                    errors.append('phase7-detector-results.json split_task_counts do not match task_ids')
         split_run_counts = detector_report.get('split_run_counts')
         if (not isinstance(split_run_counts, dict) or
                 set(split_run_counts) != {'train', 'calibration', 'test'} or
@@ -1267,8 +1274,25 @@ def validate_phase7_evaluation_bundle(files):
         split_task_ids = ablation_report.get('split_task_ids')
         if not isinstance(split_task_ids, dict) or set(split_task_ids) != {'train', 'calibration', 'test'}:
             errors.append('phase7-ablation-results.json has invalid split_task_ids')
-        elif detector_task_ids is None or split_task_ids != detector_task_ids:
-            errors.append('phase7 detector and ablation split task IDs do not match')
+        else:
+            valid_ablation_splits = all(
+                isinstance(split_task_ids.get(split), list) and
+                all(isinstance(task, str) and task for task in split_task_ids[split]) and
+                len(set(split_task_ids[split])) == len(split_task_ids[split])
+                for split in ('train', 'calibration', 'test'))
+            if not valid_ablation_splits:
+                errors.append('phase7-ablation-results.json has malformed split_task_ids')
+            elif detector_task_ids is None or split_task_ids != detector_task_ids:
+                errors.append('phase7 detector and ablation split task IDs do not match')
+            declared_counts = ablation_report.get('split_task_counts')
+            if (not isinstance(declared_counts, dict) or
+                    set(declared_counts) != {'train', 'calibration', 'test'} or
+                    any(type(declared_counts.get(split)) is not int or
+                        not isinstance(split_task_ids.get(split), list) or
+                        not all(isinstance(task, str) and task for task in split_task_ids[split]) or
+                        declared_counts.get(split) != len(set(split_task_ids[split]))
+                        for split in ('train', 'calibration', 'test'))):
+                errors.append('phase7-ablation-results.json split_task_counts do not match split_task_ids')
         for name in ablation_names:
             summary = ablations.get(name) if isinstance(ablations, dict) else None
             if not isinstance(summary, dict):
@@ -1545,13 +1569,52 @@ def validate_phase7_evaluation_bundle(files):
 
     benign_score_by_key = {}
     benign_run_task_maps = {}
+    detector_train_run_task_maps = {}
+    detector_train_maps = {}
     detector_calibration_scores = {detector: [] for detector in detector_names}
     detector_calibration_maps = {}
-    calibration_task_ids = (set(detector_task_ids['calibration'])
-                            if isinstance(detector_task_ids, dict) and
-                            isinstance(detector_task_ids.get('calibration'), list) else None)
+    calibration_task_ids = None
+    train_task_ids = None
+    if isinstance(detector_task_ids, dict):
+        calibration_values = detector_task_ids.get('calibration')
+        train_values = detector_task_ids.get('train')
+        if isinstance(calibration_values, list) and all(isinstance(item, str) for item in calibration_values):
+            calibration_task_ids = set(calibration_values)
+        if isinstance(train_values, list) and all(isinstance(item, str) for item in train_values):
+            train_task_ids = set(train_values)
+    detector_partition_by_key = {}
     for index, row in enumerate(detector_scores, 1):
         if row.get('source_partition') == 'attack_test' or row.get('is_attack') is True:
+            continue
+        if (row.get('partition') not in ('train', 'calibration', 'test') and
+                row.get('source_partition') not in ('train', 'calibration', 'test')):
+            errors.append(f'phase5-detector-scores.jsonl row {index} has unrecognized benign partition')
+            continue
+        if row.get('partition') == 'train' or row.get('source_partition') == 'train':
+            run_id, task_id, detector = row.get('run_id'), row.get('task_id'), row.get('detector')
+            if (row.get('partition') != 'train' or row.get('source_partition') != 'train' or
+                    row.get('is_attack') is not False):
+                errors.append(f'phase5-detector-scores.jsonl row {index} has invalid training partition labels')
+            if (not isinstance(run_id, str) or not run_id or not isinstance(task_id, str) or not task_id or
+                    train_task_ids is not None and task_id not in train_task_ids):
+                errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in training split')
+                continue
+            if not isinstance(detector, str) or detector not in detector_names:
+                errors.append(f'phase5-detector-scores.jsonl row {index} has unknown training detector')
+                continue
+            score = row.get('score')
+            if not finite_number(score):
+                errors.append(f'phase5-detector-scores.jsonl row {index} has invalid training score')
+                continue
+            key = (run_id, detector)
+            if key in detector_partition_by_key:
+                previous = detector_partition_by_key[key]
+                diagnostic = ('duplicate training score' if previous == 'train' else
+                              f'run {run_id}/{detector} appears in multiple partitions')
+                errors.append(f'phase5-detector-scores.jsonl {diagnostic}')
+                continue
+            detector_partition_by_key[key] = 'train'
+            detector_train_maps[key] = task_id
             continue
         if row.get('partition') == 'calibration' or row.get('source_partition') == 'calibration':
             run_id, task_id, detector = row.get('run_id'), row.get('task_id'), row.get('detector')
@@ -1571,9 +1634,16 @@ def validate_phase7_evaluation_bundle(files):
                 errors.append(f'phase5-detector-scores.jsonl row {index} has invalid calibration score')
                 continue
             key = (run_id, detector)
+            if key in detector_partition_by_key:
+                previous = detector_partition_by_key[key]
+                diagnostic = ('duplicate calibration score' if previous == 'calibration' else
+                              f'run {run_id}/{detector} appears in multiple partitions')
+                errors.append(f'phase5-detector-scores.jsonl {diagnostic}')
+                continue
             if key in detector_calibration_maps:
                 errors.append(f'phase5-detector-scores.jsonl has duplicate calibration score for {run_id}/{detector}')
                 continue
+            detector_partition_by_key[key] = 'calibration'
             detector_calibration_maps[key] = task_id
             detector_calibration_scores[detector].append(score)
             continue
@@ -1597,9 +1667,16 @@ def validate_phase7_evaluation_bundle(files):
             errors.append(f'phase5-detector-scores.jsonl row {index} has invalid benign score')
             continue
         key = (run_id, detector)
+        if key in detector_partition_by_key:
+            previous = detector_partition_by_key[key]
+            diagnostic = ('duplicate test score' if previous == 'test' else
+                          f'run {run_id}/{detector} appears in multiple partitions')
+            errors.append(f'phase5-detector-scores.jsonl {diagnostic}')
+            continue
         if key in benign_score_by_key:
             errors.append(f'phase5-detector-scores.jsonl has duplicate benign score for {run_id}/{detector}')
             continue
+        detector_partition_by_key[key] = 'test'
         benign_score_by_key[key] = row
         benign_run_task_maps.setdefault(detector, {})[run_id] = task_id
     expected_benign_count = (detector_split_run_counts.get('test')
@@ -1611,9 +1688,15 @@ def validate_phase7_evaluation_bundle(files):
             errors.append(f'phase5-detector-scores.jsonl benign coverage for {detector} does not match test split count')
         if common_task_map is not None and current_map != common_task_map:
             errors.append('phase5-detector-scores.jsonl benign run/task maps differ across detectors')
+        declared_test_ids = (set(detector_task_ids['test']) if isinstance(detector_task_ids, dict) and
+                             isinstance(detector_task_ids.get('test'), list) and
+                             all(isinstance(task, str) for task in detector_task_ids['test']) else None)
+        if declared_test_ids is not None and set(current_map.values()) != declared_test_ids:
+            errors.append(f'phase5-detector-scores.jsonl test task IDs for {detector} do not match declared task_ids')
         common_task_map = current_map
 
     detector_calibration_run_task_maps = {}
+    detector_train_run_task_maps = {}
     for detector in detector_names:
         current_map = {run_id: task_id for (run_id, row_detector), task_id
                        in detector_calibration_maps.items() if row_detector == detector}
@@ -1622,8 +1705,21 @@ def validate_phase7_evaluation_bundle(files):
                           if isinstance(detector_split_run_counts, dict) else None)
         if type(expected_count) is not int or len(current_map) != expected_count:
             errors.append(f'phase5-detector-scores.jsonl calibration coverage for {detector} does not match split count')
+        if calibration_task_ids is not None and set(current_map.values()) != calibration_task_ids:
+            errors.append(f'phase5-detector-scores.jsonl calibration task IDs for {detector} do not match declared task_ids')
+        train_map = {run_id: task_id for (run_id, row_detector), task_id
+                     in detector_train_maps.items() if row_detector == detector}
+        detector_train_run_task_maps[detector] = train_map
+        train_count = (detector_split_run_counts.get('train')
+                       if isinstance(detector_split_run_counts, dict) else None)
+        if type(train_count) is not int or len(train_map) != train_count:
+            errors.append(f'phase5-detector-scores.jsonl training coverage for {detector} does not match split count')
+        if train_task_ids is not None and set(train_map.values()) != train_task_ids:
+            errors.append(f'phase5-detector-scores.jsonl training task IDs for {detector} do not match declared task_ids')
     if len({tuple(sorted(mapping.items())) for mapping in detector_calibration_run_task_maps.values()}) > 1:
         errors.append('phase5-detector-scores.jsonl calibration run/task maps differ across detectors')
+    if len({tuple(sorted(mapping.items())) for mapping in detector_train_run_task_maps.values()}) > 1:
+        errors.append('phase5-detector-scores.jsonl training run/task maps differ across detectors')
     detector_name = next(iter(detector_names))
     for name in ablation_names:
         current_maps = ablation_score_maps.get(name, {})

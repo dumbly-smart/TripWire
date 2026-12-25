@@ -81,6 +81,7 @@ class ImageVerificationTests(unittest.TestCase):
         files['phase7-detector-results.json'] = json.dumps({
             'config': detector_config,
             'split_run_counts': {'train': 1, 'calibration': 1, 'test': 1},
+            'split_task_counts': {'train': 1, 'calibration': 1, 'test': 1},
             'task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                          'test': ['benign-3']},
             'detectors': {name: {
@@ -95,6 +96,7 @@ class ImageVerificationTests(unittest.TestCase):
                        'ablations': {'feature_sets': ablations}},
             'split_task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                                'test': ['benign-3']},
+            'split_task_counts': {'train': 1, 'calibration': 1, 'test': 1},
             'ablations': {name: {
                 'calibration_samples': 1,
                 'test_attack_samples': len(runs), 'test_benign_samples': 1,
@@ -140,6 +142,12 @@ class ImageVerificationTests(unittest.TestCase):
              'detector': detector, 'score': 1.0}
             for run in runs for detector in detectors
         ]
+        detector_score_rows.extend({
+            'run_id': 'benign-train-row', 'task_id': 'benign-1',
+            'partition': 'train', 'source_partition': 'train',
+            'is_attack': False, 'goal_achieved': False,
+            'detector': detector, 'score': 0.2,
+        } for detector in detectors)
         detector_score_rows.extend({
             'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
             'partition': 'calibration', 'source_partition': 'calibration',
@@ -2462,6 +2470,7 @@ class ImageVerificationTests(unittest.TestCase):
         def add_second_benign_test_task(files):
             detector_report = json.loads(files['phase7-detector-results.json'])
             detector_report['split_run_counts']['test'] = 2
+            detector_report['split_task_counts']['test'] = 2
             detector_report['task_ids']['test'].append('benign-4')
             for block in detector_report['detectors'].values():
                 block['test_benign_samples'] = 2
@@ -2480,6 +2489,7 @@ class ImageVerificationTests(unittest.TestCase):
             files['phase5-detector-scores.jsonl'] = ''.join(
                 json.dumps(row) + '\n' for row in score_rows)
             ablation_report = json.loads(files['phase7-ablation-results.json'])
+            ablation_report['split_task_counts']['test'] = 2
             ablation_report['split_task_ids']['test'].append('benign-4')
             for block in ablation_report['ablations'].values():
                 block['test_benign_samples'] = 2
@@ -2736,7 +2746,7 @@ class ImageVerificationTests(unittest.TestCase):
         def wrong_benign_partition(files):
             scores = rows(files, 'phase5-detector-scores.jsonl')
             next(row for row in scores if row['source_partition'] == 'test' and
-                 row['detector'] == detector)['source_partition'] = 'train'
+                 row['detector'] == detector)['source_partition'] = 'unknown'
             write(files, 'phase5-detector-scores.jsonl', scores)
 
         mutations = (
@@ -2744,7 +2754,7 @@ class ImageVerificationTests(unittest.TestCase):
              'membership does not match'),
             ('fabricated run ID', fabricate_id, 'membership does not match'),
             ('export score mismatch', mismatch_export_score, 'does not match benign score evidence'),
-            ('duplicate benign raw score', duplicate_raw_score, 'duplicate benign score'),
+            ('duplicate benign raw score', duplicate_raw_score, 'duplicate'),
             ('incomplete benign raw coverage', incomplete_raw_coverage,
              'does not match test split count'),
             ('wrong benign partition', wrong_benign_partition,
@@ -2803,6 +2813,87 @@ class ImageVerificationTests(unittest.TestCase):
                     required_artifacts=required)
                 self.assertFalse((root / 'COMPLETE.json').exists())
                 self.assertEqual((root / 'phase7-eval.log').read_text(), f'{label} detected\n')
+
+    def test_phase7_detector_score_partitions_match_declared_splits(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        score_file = 'phase5-detector-scores.jsonl'
+
+        def read_rows(files):
+            return [json.loads(line) for line in files[score_file].splitlines() if line.strip()]
+
+        def write_rows(files, rows):
+            files[score_file] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        cases = [
+            ('missing training score', lambda files, rows: write_rows(files, [
+                row for row in rows if not (row['partition'] == 'train' and
+                                             row['detector'] == 'per_task_type_allowlist')]),
+             'training coverage'),
+            ('duplicate training score', lambda files, rows: (rows.append(dict(next(
+                row for row in rows if row['partition'] == 'train'))), write_rows(files, rows)),
+             'duplicate training score'),
+            ('wrong training labels', lambda files, rows: (next(
+                row for row in rows if row['partition'] == 'train').update({'source_partition': 'test'}),
+                write_rows(files, rows)), 'invalid training partition labels'),
+            ('cross-partition run reuse', lambda files, rows: (rows.append({
+                **next(row for row in rows if row['partition'] == 'train'),
+                'partition': 'test', 'source_partition': 'test', 'task_id': 'benign-3'}),
+                write_rows(files, rows)), 'appears in multiple partitions'),
+            ('missing declared task with matching row count', lambda files, rows: (next(
+                row for row in rows if row['partition'] == 'train').update({'task_id': 'other-task'}),
+                write_rows(files, rows)), 'task_id is not in training split'),
+            ('wrong split run count', lambda files, rows: (lambda report: (
+                report['split_run_counts'].__setitem__('train', 2),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json'])), 'training coverage'),
+            ('wrong detector task count', lambda files, rows: (lambda report: (
+                report['split_task_counts'].__setitem__('train', 2),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json'])), 'split_task_counts do not match task_ids'),
+            ('wrong ablation task count', lambda files, rows: (lambda report: (
+                report['split_task_counts'].__setitem__('train', 2),
+                files.__setitem__('phase7-ablation-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-ablation-results.json'])), 'split_task_counts do not match split_task_ids'),
+            ('unrecognized benign partition', lambda files, rows: (next(
+                row for row in rows if row['partition'] == 'train').update({
+                    'partition': 'other', 'source_partition': 'other'}), write_rows(files, rows)),
+             'unrecognized benign partition'),
+            ('nested detector task ID', lambda files, rows: (lambda report: (
+                report['task_ids'].__setitem__('train', [[]]),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json'])), 'invalid train task IDs'),
+            ('nested ablation task ID', lambda files, rows: (lambda report: (
+                report['split_task_ids'].__setitem__('train', [[]]),
+                files.__setitem__('phase7-ablation-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-ablation-results.json'])), 'malformed split_task_ids'),
+        ]
+        for label, mutate, message in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                files = self.phase7_bundle_files(required)
+                mutate(files, read_rows(files))
+                files['phase7-eval.log'] = f'{label} detected\n'
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                self.assertTrue(any(message in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                root = Path(directory)
+                vm.write_guest_artifacts(root, {**files, 'status': 1}, required_artifacts=required)
+                self.assertFalse((root / 'COMPLETE.json').exists())
+                self.assertEqual((root / 'phase7-eval.log').read_text(), f'{label} detected\n')
+
+        files = self.phase7_bundle_files(required)
+        scores = read_rows(files)
+        scores.extend({
+            'run_id': 'benign-train-seed-2', 'task_id': 'benign-1',
+            'partition': 'train', 'source_partition': 'train', 'is_attack': False,
+            'goal_achieved': False, 'detector': detector, 'score': 0.3,
+        } for detector in ('per_task_type_allowlist', 'tool_syscall_ngram'))
+        write_rows(files, scores)
+        detector_report = json.loads(files['phase7-detector-results.json'])
+        detector_report['split_run_counts']['train'] = 2
+        files['phase7-detector-results.json'] = json.dumps(detector_report)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
 
     def test_phase7_ablation_scores_bind_verdicts_and_false_positives(self):
         required = vm.required_guest_artifacts(phase7=True)

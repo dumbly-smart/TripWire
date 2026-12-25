@@ -77,12 +77,13 @@ keeps explicit partition labels and score explanations. `evaluate_ablations()`
 keeps its three-value return contract; the CLI run path writes the additional
 score artifact through a private evaluator helper.
 
-The VM host gate requires the artifact, checks that each ablation and detector
-has the same benign calibration and held-out run/task map, and recomputes each
-threshold from the exported benign calibration scores using the shared
-`threshold_at_fpr()` implementation. Attack verdict scores must match their raw
-attack score, and the false-positive export must contain exactly the benign
-held-out scores above each calibrated cutoff. This validates consistency
-between generated artifacts; it does not independently validate the feature
-extractor or the agent's goal labels. No new guest experiment or measurement
-was produced by this change.
+The VM host gate requires the artifact, checks detector score coverage for all
+three benign partitions against declared task and run counts, and checks that
+ablation and detector outputs share the benign calibration and held-out
+run/task maps. It recomputes each threshold from exported benign calibration
+scores using the shared `threshold_at_fpr()` implementation. Attack verdict
+scores must match their raw attack score, and false-positive exports must
+contain exactly the benign held-out scores above each calibrated cutoff. This
+validates consistency between generated artifacts; it does not independently
+validate the feature extractor or the agent's goal labels. No new guest
+experiment or measurement was produced by these changes.
