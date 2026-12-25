@@ -68,7 +68,7 @@ canonical tiny lock SHA256 is
 locked model manifest SHA256 is
 `6f76d4346c34ba89df6e137fb661b4bb4daf322c1151b6ef0dfda981070a851f`. Guest
 cache preflight passed without downloading a model. The bundle does not record
-a separate Ollama-served digest. Source through current `eead680` has not been
+a separate Ollama-served digest. Subsequent source changes have not been
 accepted in a guest.
 
 All seven pairs and 14 per-condition traces were complete. Direct-request

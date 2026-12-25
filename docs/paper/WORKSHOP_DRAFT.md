@@ -7,7 +7,8 @@ Status: The benign, detector, and injection measurements ran with the pinned
 tiny model in a provisioned guest. A later paired capability run completed in
 an accepted guest, but the model achieved none of the injection goals. These
 preliminary measurements do not establish injection efficacy. The paired run
-validated source `1b40450`; current source `eead680` has not been guest accepted.
+validated source `1b40450`; subsequent source changes have not been accepted
+in a guest.
 
 ## Abstract
 

@@ -346,8 +346,8 @@ events were assigned, 1,776 (80.5808%) were orphaned, none were ambiguous, and
 four `stats` records were excluded from that denominator. This confirms the
 tracer and smoke pipeline ran in that guest; it does not solve attribution
 quality or validate model and attack workflows. The later paired capability
-guest acceptance validates source commit `1b40450`; source through current
-`HEAD` `eead680` has not been accepted in a guest.
+guest acceptance validates source commit `1b40450`; subsequent source changes
+have not been accepted in a guest.
 
 The measured model corpus and injection results are dated **2026-11-01** and
 used the pinned Qwen3 0.6B model from a cached guest base. The paired direct-
