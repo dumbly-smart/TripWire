@@ -2766,6 +2766,44 @@ class ImageVerificationTests(unittest.TestCase):
                         required_artifacts=required)
                     self.assertFalse((root / 'COMPLETE.json').exists())
 
+    def test_phase7_malformed_false_positive_inputs_return_validation_errors(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        cases = [
+            ('null detector summary', lambda files: (lambda report: (
+                report['detectors'].__setitem__('per_task_type_allowlist', None),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json']))),
+            ('list detector summary', lambda files: (lambda report: (
+                report['detectors'].__setitem__('per_task_type_allowlist', []),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json']))),
+            ('unhashable detector false-positive IDs', lambda files: files.__setitem__(
+                'phase5-false-positives.jsonl', json.dumps({
+                    'run_id': [], 'task_id': 'benign-3', 'detector': {},
+                    'target_false_positive_rate': 0.01, 'score': 0.8, 'threshold': 0.75,
+                }) + '\n')),
+            ('unhashable ablation false-positive IDs', lambda files: files.__setitem__(
+                'phase7-ablation-false-positives.jsonl', json.dumps({
+                    'run_id': {}, 'task_id': 'benign-3', 'ablation': [],
+                    'target_false_positive_rate': 0.01, 'score': 0.8, 'threshold': 0.75,
+                }) + '\n')),
+        ]
+        for label, mutate in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                files = self.phase7_bundle_files(required)
+                files['phase7-eval.log'] = f'{label} detected\n'
+                mutate(files)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                self.assertTrue(errors)
+                self.assertEqual(result['status'], 1)
+                root = Path(directory)
+                vm.write_guest_artifacts(
+                    root, {**result['files'], 'status': result['status']},
+                    required_artifacts=required)
+                self.assertFalse((root / 'COMPLETE.json').exists())
+                self.assertEqual((root / 'phase7-eval.log').read_text(), f'{label} detected\n')
+
     def test_phase7_ablation_scores_bind_verdicts_and_false_positives(self):
         required = vm.required_guest_artifacts(phase7=True)
         score_file = 'phase7-ablation-scores.jsonl'

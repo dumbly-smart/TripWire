@@ -1654,7 +1654,8 @@ def validate_phase7_evaluation_bundle(files):
     expected_false_positives = {}
     for (run_id, detector), row in benign_score_by_key.items():
         score = row['score']
-        target_summaries = detectors.get(detector, {}).get('targets', {}) if isinstance(detectors, dict) else {}
+        detector_block = detectors.get(detector) if isinstance(detectors, dict) else None
+        target_summaries = detector_block.get('targets') if isinstance(detector_block, dict) else {}
         for target_key in target_keys:
             target_summary = target_summaries.get(target_key) if isinstance(target_summaries, dict) else None
             threshold = target_summary.get('threshold') if isinstance(target_summary, dict) else None
@@ -1664,7 +1665,11 @@ def validate_phase7_evaluation_bundle(files):
                 }
     observed_false_positives = {}
     for index, row in enumerate(detector_false_positives, 1):
-        key = (row.get('run_id'), row.get('detector'), str(row.get('target_false_positive_rate')))
+        run_id, detector, target = (row.get('run_id'), row.get('detector'),
+                                    row.get('target_false_positive_rate'))
+        if not isinstance(run_id, str) or not isinstance(detector, str) or not finite_number(target):
+            continue
+        key = (run_id, detector, str(target))
         observed_false_positives[key] = row
     if set(observed_false_positives) != set(expected_false_positives):
         errors.append('phase5-false-positives.jsonl membership does not match benign scores and calibrated cutoffs')
