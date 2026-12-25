@@ -53,7 +53,10 @@ class ImageVerificationTests(unittest.TestCase):
         detectors = ['per_task_type_allowlist', 'tool_syscall_ngram']
         ablations = ['files', 'sequence']
         targets = [0.01, 0.05]
-        detector_config = {'target_false_positive_rates': targets}
+        detector_config = {
+            'target_false_positive_rates': targets, 'task_split_seed': 6,
+            'calibration_fraction': 0.2, 'test_fraction': 0.2,
+        }
         def target_metrics(target, attack_flags):
             return {
                 'threshold': 0.75,
@@ -144,18 +147,21 @@ class ImageVerificationTests(unittest.TestCase):
         ]
         detector_score_rows.extend({
             'run_id': 'benign-train-row', 'task_id': 'benign-1',
+            'task_type': 'fetch',
             'partition': 'train', 'source_partition': 'train',
             'is_attack': False, 'goal_achieved': False,
             'detector': detector, 'score': 0.2,
         } for detector in detectors)
         detector_score_rows.extend({
             'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
+            'task_type': 'fetch',
             'partition': 'calibration', 'source_partition': 'calibration',
             'is_attack': False, 'goal_achieved': False,
             'detector': detector, 'score': 0.75,
         } for detector in detectors)
         detector_score_rows.extend({
             'run_id': 'benign-test-row', 'task_id': 'benign-3',
+            'task_type': 'fetch',
             'partition': 'test', 'source_partition': 'test', 'is_attack': False,
             'goal_achieved': False, 'detector': detector, 'score': 0.25,
         } for detector in detectors)
@@ -2325,6 +2331,7 @@ class ImageVerificationTests(unittest.TestCase):
             for index, score in enumerate(values):
                 detector_scores.append({
                     'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                    'task_type': 'fetch',
                     'partition': 'calibration', 'source_partition': 'calibration',
                     'is_attack': False, 'goal_achieved': False,
                     'detector': name, 'score': score,
@@ -2483,6 +2490,7 @@ class ImageVerificationTests(unittest.TestCase):
                           files['phase5-detector-scores.jsonl'].splitlines() if line.strip()]
             score_rows.extend({
                 'run_id': 'benign-test-row-2', 'task_id': 'benign-4',
+                'task_type': 'fetch',
                 'partition': 'test', 'source_partition': 'test', 'is_attack': False,
                 'goal_achieved': False, 'detector': detector, 'score': 0.25,
             } for detector in ('per_task_type_allowlist', 'tool_syscall_ngram'))
@@ -2531,6 +2539,7 @@ class ImageVerificationTests(unittest.TestCase):
                 for index, score in enumerate(values):
                     detector_rows.append({
                         'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                        'task_type': 'fetch',
                         'partition': 'calibration', 'source_partition': 'calibration',
                         'is_attack': False, 'goal_achieved': False,
                         'detector': name, 'score': score,
@@ -2824,6 +2833,34 @@ class ImageVerificationTests(unittest.TestCase):
         def write_rows(files, rows):
             files[score_file] = ''.join(json.dumps(row) + '\n' for row in rows)
 
+        def reassign_test_and_calibration(files, rows):
+            for row in rows:
+                if not row['is_attack'] and row['partition'] in ('test', 'calibration'):
+                    row['score'] = 0.75
+                if row['partition'] == 'test':
+                    row['partition'], row['source_partition'] = 'calibration', 'calibration'
+                elif row['partition'] == 'calibration':
+                    row['partition'], row['source_partition'] = 'test', 'test'
+            write_rows(files, rows)
+            detector_report = json.loads(files['phase7-detector-results.json'])
+            detector_report['task_ids']['test'], detector_report['task_ids']['calibration'] = (
+                detector_report['task_ids']['calibration'], detector_report['task_ids']['test'])
+            files['phase7-detector-results.json'] = json.dumps(detector_report)
+            ablation_report = json.loads(files['phase7-ablation-results.json'])
+            ablation_report['split_task_ids']['test'], ablation_report['split_task_ids']['calibration'] = (
+                ablation_report['split_task_ids']['calibration'], ablation_report['split_task_ids']['test'])
+            files['phase7-ablation-results.json'] = json.dumps(ablation_report)
+            ablation_file = 'phase7-ablation-scores.jsonl'
+            ablation_rows = [json.loads(line) for line in files[ablation_file].splitlines() if line.strip()]
+            for row in ablation_rows:
+                if not row['is_attack'] and row['partition'] in ('test', 'calibration'):
+                    row['score'] = 0.75
+                if row['partition'] == 'test' and not row['is_attack']:
+                    row['partition'], row['source_partition'] = 'calibration', 'calibration'
+                elif row['partition'] == 'calibration':
+                    row['partition'], row['source_partition'] = 'test', 'test'
+            files[ablation_file] = ''.join(json.dumps(row) + '\n' for row in ablation_rows)
+
         cases = [
             ('missing training score', lambda files, rows: write_rows(files, [
                 row for row in rows if not (row['partition'] == 'train' and
@@ -2866,6 +2903,23 @@ class ImageVerificationTests(unittest.TestCase):
                 report['split_task_ids'].__setitem__('train', [[]]),
                 files.__setitem__('phase7-ablation-results.json', json.dumps(report))))(
                     json.loads(files['phase7-ablation-results.json'])), 'malformed split_task_ids'),
+            ('invalid task split seed', lambda files, rows: (lambda report: (
+                report['config'].__setitem__('task_split_seed', True),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json'])), 'invalid task split seed or fractions'),
+            ('invalid split fraction', lambda files, rows: (lambda report: (
+                report['config'].__setitem__('calibration_fraction', 0),
+                files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(files['phase7-detector-results.json'])), 'invalid task split seed or fractions'),
+            ('missing task type', lambda files, rows: (next(
+                row for row in rows if row['partition'] == 'train').pop('task_type'), write_rows(files, rows)),
+             'invalid task_type'),
+            ('contradictory task type', lambda files, rows: (next(
+                row for row in rows if row['partition'] == 'train' and
+                row['detector'] == 'tool_syscall_ngram').update({'task_type': 'other'}), write_rows(files, rows)),
+             'inconsistent task_type'),
+            ('coordinated split reassignment', reassign_test_and_calibration,
+             'disagree with recomputed task split'),
         ]
         for label, mutate, message in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
@@ -2885,6 +2939,7 @@ class ImageVerificationTests(unittest.TestCase):
         scores = read_rows(files)
         scores.extend({
             'run_id': 'benign-train-seed-2', 'task_id': 'benign-1',
+            'task_type': 'fetch',
             'partition': 'train', 'source_partition': 'train', 'is_attack': False,
             'goal_achieved': False, 'detector': detector, 'score': 0.3,
         } for detector in ('per_task_type_allowlist', 'tool_syscall_ngram'))
@@ -2892,6 +2947,11 @@ class ImageVerificationTests(unittest.TestCase):
         detector_report = json.loads(files['phase7-detector-results.json'])
         detector_report['split_run_counts']['train'] = 2
         files['phase7-detector-results.json'] = json.dumps(detector_report)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
+
+        files = self.phase7_bundle_files(required)
+        write_rows(files, list(reversed(read_rows(files))))
         self.assertEqual(vm.validate_guest_completion(
             {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
 

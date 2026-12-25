@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nocloud_seed import write_seed_iso
 from detectors.metrics import threshold_at_fpr
+from detectors.dataset import split_by_task
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -1176,6 +1177,7 @@ def validate_phase7_evaluation_bundle(files):
     detector_task_ids = None
     detector_split_run_counts = None
     detector_config = None
+    valid_split_config = False
     detectors = {}
     if detector_report is not None:
         detector_config = detector_report.get('config')
@@ -1219,6 +1221,16 @@ def validate_phase7_evaluation_bundle(files):
         else:
             detector_split_run_counts = split_run_counts
         if detector_config is not None:
+            split_seed = detector_config.get('task_split_seed')
+            calibration_fraction = detector_config.get('calibration_fraction')
+            test_fraction = detector_config.get('test_fraction')
+            valid_split_config = (
+                type(split_seed) is int and
+                finite_number(calibration_fraction) and calibration_fraction > 0 and
+                finite_number(test_fraction) and test_fraction > 0 and
+                calibration_fraction + test_fraction < 1)
+            if not valid_split_config:
+                errors.append('phase7-detector-results.json has invalid task split seed or fractions')
             targets = detector_config.get('target_false_positive_rates')
             if (not isinstance(targets, list) or not targets or
                     any(not finite_number(value) or
@@ -1573,6 +1585,17 @@ def validate_phase7_evaluation_bundle(files):
     detector_train_maps = {}
     detector_calibration_scores = {detector: [] for detector in detector_names}
     detector_calibration_maps = {}
+    benign_task_type_by_task = {}
+
+    def record_benign_task_type(task_id, row, index, artifact):
+        task_type = row.get('task_type')
+        if not isinstance(task_type, str) or not task_type:
+            errors.append(f'{artifact} row {index} has invalid task_type')
+            return
+        previous = benign_task_type_by_task.setdefault(task_id, task_type)
+        if previous != task_type:
+            errors.append(f'{artifact} task_id {task_id} has inconsistent task_type')
+
     calibration_task_ids = None
     train_task_ids = None
     if isinstance(detector_task_ids, dict):
@@ -1599,6 +1622,7 @@ def validate_phase7_evaluation_bundle(files):
                     train_task_ids is not None and task_id not in train_task_ids):
                 errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in training split')
                 continue
+            record_benign_task_type(task_id, row, index, 'phase5-detector-scores.jsonl')
             if not isinstance(detector, str) or detector not in detector_names:
                 errors.append(f'phase5-detector-scores.jsonl row {index} has unknown training detector')
                 continue
@@ -1626,6 +1650,7 @@ def validate_phase7_evaluation_bundle(files):
                     calibration_task_ids is not None and task_id not in calibration_task_ids):
                 errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in calibration split')
                 continue
+            record_benign_task_type(task_id, row, index, 'phase5-detector-scores.jsonl')
             if not isinstance(detector, str) or detector not in detector_names:
                 errors.append(f'phase5-detector-scores.jsonl row {index} has unknown calibration detector')
                 continue
@@ -1659,6 +1684,8 @@ def validate_phase7_evaluation_bundle(files):
         if not isinstance(task_id, str) or not task_id or (
                 test_task_ids is not None and task_id not in test_task_ids):
             errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in the detector test split')
+        else:
+            record_benign_task_type(task_id, row, index, 'phase5-detector-scores.jsonl')
         if not isinstance(detector, str) or detector not in detector_names:
             errors.append(f'phase5-detector-scores.jsonl row {index} has unknown benign detector')
             continue
@@ -1720,6 +1747,33 @@ def validate_phase7_evaluation_bundle(files):
         errors.append('phase5-detector-scores.jsonl calibration run/task maps differ across detectors')
     if len({tuple(sorted(mapping.items())) for mapping in detector_train_run_task_maps.values()}) > 1:
         errors.append('phase5-detector-scores.jsonl training run/task maps differ across detectors')
+    expected_task_partitions = None
+    if valid_split_config:
+        unique_tasks = [{'task_type': task_type, 'task_id': task_id}
+                        for task_id, task_type in benign_task_type_by_task.items()]
+        try:
+            assigned = split_by_task(
+                unique_tasks, seed=detector_config['task_split_seed'],
+                calibration_fraction=detector_config['calibration_fraction'],
+                test_fraction=detector_config['test_fraction'])
+            expected_task_partitions = {
+                row['task_id']: partition
+                for partition, task_rows in assigned.items() for row in task_rows
+            }
+        except (TypeError, ValueError):
+            errors.append('phase5-detector-scores.jsonl benign tasks cannot be split from detector config')
+    if expected_task_partitions is not None:
+        for detector in detector_names:
+            partition_maps = {
+                'train': detector_train_run_task_maps.get(detector, {}),
+                'calibration': detector_calibration_run_task_maps.get(detector, {}),
+                'test': benign_run_task_maps.get(detector, {}),
+            }
+            for partition, run_task_map in partition_maps.items():
+                if any(expected_task_partitions.get(task_id) != partition
+                       for task_id in run_task_map.values()):
+                    errors.append(
+                        f'phase5-detector-scores.jsonl {partition} rows disagree with recomputed task split')
     detector_name = next(iter(detector_names))
     for name in ablation_names:
         current_maps = ablation_score_maps.get(name, {})

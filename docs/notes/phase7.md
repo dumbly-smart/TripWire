@@ -81,9 +81,13 @@ The VM host gate requires the artifact, checks detector score coverage for all
 three benign partitions against declared task and run counts, and checks that
 ablation and detector outputs share the benign calibration and held-out
 run/task maps. It recomputes each threshold from exported benign calibration
-scores using the shared `threshold_at_fpr()` implementation. Attack verdict
-scores must match their raw attack score, and false-positive exports must
-contain exactly the benign held-out scores above each calibrated cutoff. This
-validates consistency between generated artifacts; it does not independently
-validate the feature extractor or the agent's goal labels. No new guest
-experiment or measurement was produced by these changes.
+scores using the shared `threshold_at_fpr()` implementation. The gate also
+reruns the shared `split_by_task()` algorithm from the recorded seed, fractions,
+and benign `task_type`/`task_id` pairs. This catches a split that is internally
+consistent across artifacts but disagrees with the recorded configuration;
+repeated runs of one task remain assigned together. Attack verdict scores must
+match their raw attack score, and false-positive exports must contain exactly
+the benign held-out scores above each calibrated cutoff. These checks do not
+independently validate the feature extractor, original corpus identity, or the
+agent's goal labels. No new guest experiment or measurement was produced by
+these changes.
