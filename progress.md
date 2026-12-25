@@ -4,6 +4,30 @@ Status is split between code present in the repository and experiments that
 have produced usable evidence. “Implemented” does not mean the research
 acceptance criterion is met.
 
+## Current-source guest attempt (2026-12-25; unaccepted)
+
+Source commit `e5d20fa` booted in a fresh KVM overlay from the cached tiny-model
+guest. It reached `TRIPWIRE_STAGE=model-install`, which the runner emits only
+after `make check`, `make test`, `smoke_bpf.sh`, and `smoke_agent_join.sh` all
+return zero. Their guest-local logs were not exported because the run never
+returned a result bundle. It then began generating a new benign corpus with
+`qwen3:0.6b-q4_K_M`, 1,536 MiB guest RAM, 1,024 MiB of guest-only swap, and the
+default three seeds. The host safety guard stopped the run:
+
+```text
+MemAvailable=2206 MiB; need at least 3072 MiB (2x guest RAM)
+```
+
+The run has no `TRIPWIRE_RESULT` or `COMPLETE.json`; it is not an accepted
+corpus or evaluation. Its partial overlay and serial log remain in
+`data/vm/runs/tripwire-phase3-7-e5d20fa-tiny-20261225/` and
+`data/vm/tripwire-phase3-7-e5d20fa-tiny-20261225.qcow2`. A direct evaluation
+launch against the old cached corpus was refused because its backing
+provenance lacked `run_id`; generating a corpus inside the current guest avoids
+using that legacy archive as trusted input. An intermediate launch selected the
+default 8B model by mistake and was stopped during its 2.6/5.2 GB pull; it also
+produced no result. No new task-success or taxonomy measurements are claimed.
+
 ## Latest paired capability guest acceptance (2026-12-24 UTC)
 
 Source commit `1b40450` passed host validation on a fresh KVM overlay backed by

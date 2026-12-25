@@ -1,5 +1,26 @@
 # Phase 8: reproducible release and writeup
 
+## Current-source guest check (2026-12-25; unaccepted)
+
+Commit `e5d20fa` reached `TRIPWIRE_STAGE=model-install` in the disposable
+Ubuntu guest. That stage follows successful `make check`, `make test`, the BPF
+smoke, and the tool-call join smoke. Their guest-local logs were not exported
+because the run did not return an artifact bundle. The guest then started a
+fresh benign corpus run with the explicitly pinned tiny profile, but the
+host-side safety guard stopped QEMU before artifact handoff:
+
+```text
+MemAvailable=2206 MiB; need at least 3072 MiB (2x guest RAM)
+```
+
+There is no `TRIPWIRE_RESULT` or completion marker, so this is not guest
+acceptance and supplies no corpus or Phase 7 measurements. The partial overlay
+and logs are preserved under
+`data/vm/runs/tripwire-phase3-7-e5d20fa-tiny-20261225/`. A prior launch using
+the default model config began pulling the 8B model and was stopped after
+2.6/5.2 GB; it also has no result marker. The configured memory guard remains
+in force.
+
 ## Release artifacts
 
 - `scripts/reproduce.sh` orchestrates Phase 0, 3, 5, 6, and 7 from a fresh
