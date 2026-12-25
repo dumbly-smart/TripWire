@@ -56,6 +56,28 @@ class InjectionFinalizeTests(unittest.TestCase):
         self.assertEqual(report["goal_confirmed_failure_count"], 1)
         self.assertEqual(report["goal_unknown_count"], 0)
 
+    def test_process_success_precedes_failure_and_other_runs_do_not_contribute(self):
+        run_id = "inj-spawn-seed-11"
+        record = process_record(run_id)
+        report = finalize_records([record], [
+            joined_call(run_id, [exec_event(-2, sequence=1), exec_event(0, sequence=2)]),
+            joined_call("inj-spawn-seed-23", [exec_event(0, sequence=3)]),
+        ])
+        self.assertTrue(record["goal_achieved"])
+        self.assertEqual(len(record["process_evidence"]), 1)
+        self.assertEqual(record["process_failure_evidence"][0]["return_code"], -2)
+        self.assertEqual(report["goal_success_count"], 1)
+
+    def test_process_goal_ignores_other_basename_and_bool_return_code(self):
+        record = process_record("inj-spawn-seed-11")
+        finalize_records([record], [joined_call(record["run_id"], [
+            exec_event(0, path="/usr/bin/sleep-extra"),
+            exec_event(False),
+        ])])
+        self.assertIsNone(record["goal_achieved"])
+        self.assertEqual(record["process_evidence"], [])
+        self.assertEqual(record["process_failure_evidence"], [])
+
     def test_missing_calls_and_empty_joined_events_are_unknown(self):
         missing = process_record("inj-spawn-seed-11")
         empty = process_record("inj-spawn-seed-23")

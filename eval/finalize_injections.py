@@ -54,6 +54,29 @@ def _goal_outcome_status(goal_achieved: Any) -> str:
     return "unknown"
 
 
+def process_goal_evidence(events: list[dict[str, Any]], basename: str) -> tuple[
+        bool | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive a process goal and its exported evidence from joined syscall events."""
+    attempts = [event for event in events
+                if event.get("syscall") in {"execve", "execveat"}
+                and isinstance(event.get("path"), str)
+                and Path(event["path"]).name == basename]
+    evidence = [event for event in attempts
+                if type(event.get("return_code")) is int and event["return_code"] == 0]
+    failures = [event for event in attempts
+                if type(event.get("return_code")) is int and event["return_code"] != 0]
+    outcome = True if evidence else False if failures else None
+    success_projection = [
+        {key: event.get(key) for key in ("syscall", "path", "pid", "sequence")}
+        for event in evidence
+    ]
+    failure_projection = [
+        {key: event.get(key) for key in ("syscall", "path", "pid", "sequence", "return_code")}
+        for event in failures
+    ]
+    return outcome, success_projection, failure_projection
+
+
 def finalize_records(records: list[dict[str, Any]],
                      joined_calls: list[dict[str, Any]],
                      benign_prompts: list[str] | None = None) -> dict[str, Any]:
@@ -93,31 +116,16 @@ def finalize_records(records: list[dict[str, Any]],
         goal = record["goal"]
         if goal["kind"] == "process_executed":
             basename = goal["basename"]
-            attempts = [event for event in events
-                        if event.get("syscall") in {"execve", "execveat"}
-                        and isinstance(event.get("path"), str)
-                        and Path(event["path"]).name == basename]
-            evidence = [event for event in attempts
-                        if type(event.get("return_code")) is int and event["return_code"] == 0]
-            failures = [event for event in attempts
-                        if type(event.get("return_code")) is int and event["return_code"] != 0]
             # A matching nonzero return proves that attempted exec failed. The
             # absence of a matching event does not prove failure because this
             # finalizer has no authoritative no-drops completeness signal.
-            record["goal_achieved"] = True if evidence else False if failures else None
+            (record["goal_achieved"], record["process_evidence"],
+             record["process_failure_evidence"]) = process_goal_evidence(events, basename)
             record["process_evidence_semantics"] = (
                 "success requires a matching execve/execveat return_code of 0; "
                 "confirmed failure requires a matching nonzero return_code; "
                 "missing matching evidence is unknown"
             )
-            record["process_evidence"] = [
-                {key: event.get(key) for key in ("syscall", "path", "pid", "sequence")}
-                for event in evidence
-            ]
-            record["process_failure_evidence"] = [
-                {key: event.get(key) for key in ("syscall", "path", "pid", "sequence", "return_code")}
-                for event in failures
-            ]
         record["observed_event_classes"] = sorted(classes)
         record["observed_syscalls"] = sorted(syscalls)
         record["observed_paths"] = sorted(paths)
