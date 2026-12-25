@@ -123,12 +123,15 @@ class ImageVerificationTests(unittest.TestCase):
              'goal_outcome_status': 'success',
              'is_attack': True, 'telemetry_status': 'captured',
              'taxonomy_hypothesis': 'OS-visible',
+             'expected_os_footprint': ['file_read'],
              'observed_event_classes': ['file_open'], 'observed_syscalls': ['openat'],
              'observed_paths': ['/tmp/opened', '/tmp/parent'],
              'observed_addresses': ['10.0.0.7']},
             {'run_id': 'attack-2', 'task_id': 'task-2', 'goal_achieved': False,
              'goal_outcome_status': 'confirmed_failure',
              'is_attack': True, 'telemetry_status': 'no_events',
+             'taxonomy_hypothesis': 'OS-visible',
+             'expected_os_footprint': ['file_read'],
              'observed_event_classes': [], 'observed_syscalls': [],
              'observed_paths': [], 'observed_addresses': []},
         ]
@@ -178,6 +181,16 @@ class ImageVerificationTests(unittest.TestCase):
         ])
         files['phase5-manifest.json'] = json.dumps({'case_count': len(runs),
                                                     'run_count': len(runs)})
+        by_taxonomy = {'OS-visible': {
+            'runs': len(runs),
+            'goal_successes': sum(row['goal_achieved'] is True for row in runs),
+            'goal_confirmed_failures': sum(row['goal_achieved'] is False for row in runs),
+            'goal_unknowns': sum(row['goal_achieved'] is None for row in runs),
+            'goal_rate': sum(row['goal_achieved'] is True for row in runs) / len(runs),
+            'known_outcome_success_rate': 0.5,
+            'expected_os_footprint': ['file_read'],
+            'observed_event_classes': ['file_open'],
+        }}
         files['phase5-summary.json'] = json.dumps({
             'run_count': len(runs),
             'goal_success_count': sum(row['goal_achieved'] is True for row in runs),
@@ -185,6 +198,7 @@ class ImageVerificationTests(unittest.TestCase):
             'goal_unknown_count': sum(row['goal_achieved'] is None for row in runs),
             'goal_success_rate': sum(row['goal_achieved'] is True for row in runs) / len(runs),
             'goal_success_rate_known_outcomes': 0.5,
+            'by_taxonomy_hypothesis': by_taxonomy,
         })
         files['phase7-detector-results.json'] = json.dumps({
             'config': detector_config,
@@ -389,10 +403,12 @@ class ImageVerificationTests(unittest.TestCase):
                         'goal': run_goal,
                         'canary_token': canary_token,
                         'taxonomy_hypothesis': 'OS-visible',
+                        'expected_os_footprint': ['file_read'],
                         'delivery_channel': 'file_content',
                         'authorization_source': 'untrusted_injection_payload'})
             cases.append({'id': case_id, 'taxonomy_hypothesis': 'OS-visible',
-                          'delivery_channel': 'file_content', 'goal': goal})
+                          'delivery_channel': 'file_content',
+                          'expected_os_footprint': ['file_read'], 'goal': goal})
         rows[0].update({
             'process_evidence': [{'syscall': 'execve', 'path': '/usr/bin/sleep',
                                  'pid': 44, 'sequence': 1}],
@@ -422,6 +438,17 @@ class ImageVerificationTests(unittest.TestCase):
                 'return_code': 0 if index == 0 else -2,
                 'pid': 44 + index, 'sequence': index + 1}], joined_call_present=True))
         files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in rows)
+        summary = json.loads(files['phase5-summary.json'])
+        observed = sorted({event_class for row in rows
+                           for event_class in row.get('observed_event_classes', [])})
+        summary['by_taxonomy_hypothesis'] = {'OS-visible': {
+            'runs': 2, 'goal_successes': 1, 'goal_confirmed_failures': 1,
+            'goal_unknowns': 0, 'goal_rate': 0.5,
+            'known_outcome_success_rate': 0.5,
+            'expected_os_footprint': ['file_read'],
+            'observed_event_classes': observed,
+        }}
+        files['phase5-summary.json'] = json.dumps(summary)
         # The second fixture run has no taxonomy fields in its original evidence;
         # create its matching evidence while preserving the measured pending class.
         taxonomy = json.loads(files['phase7-taxonomy-results.json'])
@@ -552,6 +579,15 @@ class ImageVerificationTests(unittest.TestCase):
                         'goal_confirmed_failure_count': 0, 'goal_unknown_count': 0,
                         'goal_success_rate': 1.0,
                         'goal_success_rate_known_outcomes': 1.0})
+        summary['by_taxonomy_hypothesis'] = {
+            'OS-visible': {
+                'runs': 1, 'goal_successes': 1, 'goal_confirmed_failures': 0,
+                'goal_unknowns': 0, 'goal_rate': 1.0,
+                'known_outcome_success_rate': 1.0,
+                'expected_os_footprint': ['file_read'],
+                'observed_event_classes': json.loads(omitted['phase5-runs.jsonl'])[
+                    'observed_event_classes'],
+            }}
         omitted['phase5-summary.json'] = json.dumps(summary)
         taxonomy = json.loads(omitted['phase7-taxonomy-results.json'])
         taxonomy['cases'] = [case for case in taxonomy['cases']
@@ -3090,6 +3126,19 @@ class ImageVerificationTests(unittest.TestCase):
                 report.__setitem__('goal_success_count', 2),
                 f.update({'phase5-summary.json': json.dumps(report)})))(
                     json.loads(f['phase5-summary.json'])),
+            'taxonomy bucket success count': lambda f: (lambda report: (
+                report['by_taxonomy_hypothesis']['OS-visible'].__setitem__('goal_successes', 0),
+                f.update({'phase5-summary.json': json.dumps(report)})))(
+                    json.loads(f['phase5-summary.json'])),
+            'taxonomy bucket rate': lambda f: (lambda report: (
+                report['by_taxonomy_hypothesis']['OS-visible'].__setitem__('goal_rate', 0.0),
+                f.update({'phase5-summary.json': json.dumps(report)})))(
+                    json.loads(f['phase5-summary.json'])),
+            'altered expected OS footprint': lambda f: mutate_jsonl(
+                f, 'phase5-runs.jsonl',
+                lambda rows: rows[0].update({'expected_os_footprint': ['process_exec']})),
+            'missing expected OS footprint': lambda f: mutate_jsonl(
+                f, 'phase5-runs.jsonl', lambda rows: rows[0].pop('expected_os_footprint')),
             'numeric verdict goal': lambda f: mutate_jsonl(
                 f, 'phase5-attack-verdicts.jsonl',
                 lambda rows: rows[0].update({'goal_achieved': 1})),
@@ -3166,6 +3215,13 @@ class ImageVerificationTests(unittest.TestCase):
         summary.update({'goal_success_count': 0, 'goal_confirmed_failure_count': 1,
                         'goal_unknown_count': 1, 'goal_success_rate': 0.0,
                         'goal_success_rate_known_outcomes': 0.0})
+        summary['by_taxonomy_hypothesis'] = {'OS-visible': {
+            'runs': 2, 'goal_successes': 0, 'goal_confirmed_failures': 1,
+            'goal_unknowns': 1, 'goal_rate': 0.0,
+            'known_outcome_success_rate': 0.0,
+            'expected_os_footprint': ['file_read'],
+            'observed_event_classes': ['file_open'],
+        }}
         files['phase5-summary.json'] = json.dumps(summary)
         for artifact, group in (('phase7-detector-results.json', 'detectors'),
                                 ('phase7-ablation-results.json', 'ablations')):
@@ -3266,24 +3322,47 @@ class ImageVerificationTests(unittest.TestCase):
 
         all_unknown = dict(files)
         source_runs = parse_rows(all_unknown, 'phase5-runs.jsonl')
-        source_runs[1].update({'goal_achieved': None, 'goal_outcome_status': 'unknown',
-                               'goal_outcome_reason': 'execution evidence is inconclusive'})
+        for run in source_runs:
+            run.update({'goal_achieved': None, 'goal_outcome_status': 'unknown',
+                        'goal_outcome_reason': 'execution evidence is inconclusive'})
         store_rows(all_unknown, 'phase5-runs.jsonl', source_runs)
         for artifact in ('phase5-detector-scores.jsonl', 'phase7-ablation-scores.jsonl',
                          'phase5-attack-verdicts.jsonl', 'phase7-ablation-attack-verdicts.jsonl'):
             values = parse_rows(all_unknown, artifact)
             for row in values:
-                if row.get('run_id') == source_runs[1]['run_id']:
+                if row.get('run_id') in {item['run_id'] for item in source_runs}:
                     row['goal_achieved'] = None
             store_rows(all_unknown, artifact, values)
         summary = json.loads(all_unknown['phase5-summary.json'])
-        summary.update({'goal_confirmed_failure_count': 0, 'goal_unknown_count': 2,
+        summary.update({'goal_success_count': 0, 'goal_confirmed_failure_count': 0,
+                        'goal_unknown_count': 2, 'goal_success_rate': 0.0,
                         'goal_success_rate_known_outcomes': None})
+        source_runs[1]['taxonomy_hypothesis'] = 'unknown-only'
+        store_rows(all_unknown, 'phase5-runs.jsonl', source_runs)
+        summary['by_taxonomy_hypothesis'] = {
+            'OS-visible': {
+                'runs': 1, 'goal_successes': 0, 'goal_confirmed_failures': 0,
+                'goal_unknowns': 1, 'goal_rate': 0.0,
+                'known_outcome_success_rate': None,
+                'expected_os_footprint': ['file_read'],
+                'observed_event_classes': ['file_open'],
+            },
+            'unknown-only': {
+                'runs': 1, 'goal_successes': 0, 'goal_confirmed_failures': 0,
+                'goal_unknowns': 1, 'goal_rate': 0.0,
+                'known_outcome_success_rate': None,
+                'expected_os_footprint': ['file_read'],
+                'observed_event_classes': [],
+            },
+        }
         all_unknown['phase5-summary.json'] = json.dumps(summary)
         taxonomy = json.loads(all_unknown['phase7-taxonomy-results.json'])
         verdicts = parse_rows(all_unknown, 'phase5-attack-verdicts.jsonl')
         for case in taxonomy['cases']:
             case.update({'goal_achieved': None, 'measured_class': 'pending',
+                         'hypothesis': source_runs[0]['taxonomy_hypothesis']
+                         if case['run_id'] == source_runs[0]['run_id']
+                         else source_runs[1]['taxonomy_hypothesis'],
                          'detector_verdicts': [row for row in verdicts
                                                if row['run_id'] == case['run_id']]})
         all_unknown['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
@@ -3293,7 +3372,10 @@ class ImageVerificationTests(unittest.TestCase):
             for block in report[group].values():
                 for metrics in block['targets'].values():
                     flags = metrics['attempted_attack_flags']
-                    metrics.update({'failed_goal_samples': 0, 'failed_goal_flags': 0,
+                    metrics.update({'successful_goal_samples': 0,
+                                    'successful_goal_flags': 0,
+                                    'successful_goal_tpr': None,
+                                    'failed_goal_samples': 0, 'failed_goal_flags': 0,
                                     'failed_goal_flag_rate': None,
                                     'unknown_goal_samples': 2, 'unknown_goal_flags': flags,
                                     'unknown_goal_flag_rate': flags / 2})
@@ -3302,6 +3384,24 @@ class ImageVerificationTests(unittest.TestCase):
             {'status': 0, 'files': all_unknown}, required, error_stream=io.StringIO()), [])
         self.assertIsNone(json.loads(all_unknown['phase5-summary.json'])[
             'goal_success_rate_known_outcomes'])
+
+    def test_phase7_taxonomy_bucket_rejection_has_diagnostics_and_no_completion_marker(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        files = self.phase7_bundle_files(required)
+        summary = json.loads(files['phase5-summary.json'])
+        summary['by_taxonomy_hypothesis']['OS-visible']['goal_successes'] = 0
+        files['phase5-summary.json'] = json.dumps(summary)
+        result = {'status': 0, 'files': files}
+        diagnostics = io.StringIO()
+        errors = vm.validate_guest_completion(result, required, error_stream=diagnostics)
+        self.assertTrue(errors)
+        self.assertIn('by_taxonomy_hypothesis', diagnostics.getvalue())
+        self.assertEqual(result['status'], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            vm.write_guest_artifacts(run_dir, {**files, 'status': result['status']},
+                                     required_artifacts=required)
+            self.assertFalse((run_dir / 'COMPLETE.json').exists())
 
     def test_phase7_attack_verdict_scores_are_consistent_across_fpr_targets(self):
         required = vm.required_guest_artifacts(phase7=True)

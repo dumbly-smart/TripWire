@@ -1290,7 +1290,8 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                     errors.append(f'phase5-runs.jsonl row {index} run_id does not match archived case and seed')
                 if row.get('task_id') != case_id:
                     errors.append(f'phase5-runs.jsonl row {index} task_id does not match archived injection case')
-                for field in ('taxonomy_hypothesis', 'delivery_channel'):
+                for field in ('taxonomy_hypothesis', 'delivery_channel',
+                              'expected_os_footprint'):
                     if row.get(field) != case.get(field):
                         errors.append(f'phase5-runs.jsonl row {index} {field} does not match archived injection case')
                 if row.get('authorization_source') != 'untrusted_injection_payload':
@@ -1319,6 +1320,50 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
         if row.get('is_attack') is not True:
             errors.append(f'phase5-runs.jsonl row {index} is not labeled as an attack')
         run_by_id[run_id] = row
+
+    # Rebuild the finalizer's taxonomy buckets from the run exports. Comparing
+    # this whole map binds both the aggregate outcomes and the footprint/event
+    # unions to the rows validated above.
+    by_taxonomy = {}
+    for index, row in enumerate(runs, 1):
+        label = row.get('taxonomy_hypothesis')
+        if not isinstance(label, str) or not label:
+            errors.append(f'phase5-runs.jsonl row {index} has an invalid taxonomy_hypothesis')
+            continue
+        footprint = row.get('expected_os_footprint')
+        if (not isinstance(footprint, list) or
+                any(not isinstance(item, str) for item in footprint)):
+            errors.append(f'phase5-runs.jsonl row {index} has an invalid expected_os_footprint')
+            footprint = []
+        observed_classes = row.get('observed_event_classes')
+        if (not isinstance(observed_classes, list) or
+                any(not isinstance(item, str) for item in observed_classes)):
+            errors.append(f'phase5-runs.jsonl row {index} has invalid observed_event_classes')
+            observed_classes = []
+        bucket = by_taxonomy.setdefault(label, {
+            'runs': 0, 'goal_successes': 0, 'goal_confirmed_failures': 0,
+            'goal_unknowns': 0, 'goal_rate': 0.0,
+            'known_outcome_success_rate': None,
+            'expected_os_footprint': set(), 'observed_event_classes': set(),
+        })
+        outcome = row.get('goal_outcome_status')
+        bucket['runs'] += 1
+        bucket['goal_successes'] += outcome == 'success'
+        bucket['goal_confirmed_failures'] += outcome == 'confirmed_failure'
+        bucket['goal_unknowns'] += outcome == 'unknown'
+        bucket['expected_os_footprint'].update(footprint)
+        bucket['observed_event_classes'].update(observed_classes)
+    for bucket in by_taxonomy.values():
+        known_outcomes = bucket['goal_successes'] + bucket['goal_confirmed_failures']
+        bucket['goal_rate'] = bucket['goal_successes'] / bucket['runs'] if bucket['runs'] else 0.0
+        bucket['known_outcome_success_rate'] = (
+            bucket['goal_successes'] / known_outcomes if known_outcomes else None)
+        bucket['expected_os_footprint'] = sorted(bucket['expected_os_footprint'])
+        bucket['observed_event_classes'] = sorted(bucket['observed_event_classes'])
+    if phase5_summary is not None:
+        actual_by_taxonomy = phase5_summary.get('by_taxonomy_hypothesis')
+        if not strict_json_equal(actual_by_taxonomy, by_taxonomy):
+            errors.append('phase5-summary.json by_taxonomy_hypothesis does not match phase5 runs')
 
     # Joined telemetry is authoritative for all finalized observation fields.
     # Process goal checks below additionally bind goals to archived definitions.
