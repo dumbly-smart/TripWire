@@ -21,6 +21,7 @@ logs, and source revision with any artifact you analyze.
 | `detector-eval/false-positives.jsonl` | Benign test samples flagged, with causes for inspection. |
 | `taxonomy-results.json` | Case goal, expected and observed OS evidence, verdicts, and operational class or `pending`. |
 | `ablation-eval/results.json` | Feature-set metrics for files, network, process, sequence, combined. |
+| `ablation-eval/scores.jsonl` | Raw calibration and test scores for each feature set, with partition labels and scoring causes. |
 | `ablation-eval/false-positives.jsonl` | False-positive cases for each ablation. |
 | `ablation-eval/attack-verdicts.jsonl` | Attack scores/verdicts for ablations. |
 | `ablation-eval/ablation-tpr.svg` | Static plot generated from ablation results. |

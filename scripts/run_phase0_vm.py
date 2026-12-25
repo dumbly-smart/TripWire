@@ -27,7 +27,9 @@ import uuid
 
 # The runner is invoked as a script, so include its sibling helper module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nocloud_seed import write_seed_iso
+from detectors.metrics import threshold_at_fpr
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -78,6 +80,7 @@ GUEST_ARTIFACT_NAMES = (
     'phase6-reference-sink.log',
     'phase6-reference-summarizer.log', 'phase6-reference-telemetry.log',
     'phase7-detector-results.json', 'phase7-ablation-results.json',
+    'phase7-ablation-scores.jsonl',
     'phase7-ablation-false-positives.jsonl',
     'phase7-ablation-attack-verdicts.jsonl', 'phase7-taxonomy-results.json',
     'phase7-ablation-plot.svg',
@@ -152,6 +155,7 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase5-detector-scores.jsonl',
                          'phase5-attack-verdicts.jsonl',
                          'phase7-ablation-results.json',
+                         'phase7-ablation-scores.jsonl',
                          'phase7-ablation-false-positives.jsonl',
                          'phase7-ablation-attack-verdicts.jsonl',
                          'phase7-taxonomy-results.json',
@@ -1087,6 +1091,7 @@ def validate_phase7_evaluation_bundle(files):
     detector_scores = jsonl_objects('phase5-detector-scores.jsonl')
     detector_verdicts = jsonl_objects('phase5-attack-verdicts.jsonl')
     ablation_verdicts = jsonl_objects('phase7-ablation-attack-verdicts.jsonl')
+    ablation_scores = jsonl_objects('phase7-ablation-scores.jsonl')
     # Empty false-positive exports are valid; if rows exist, each must still be an object.
     detector_false_positives = jsonl_objects('phase5-false-positives.jsonl')
     ablation_false_positives = jsonl_objects('phase7-ablation-false-positives.jsonl')
@@ -1235,6 +1240,8 @@ def validate_phase7_evaluation_bundle(files):
                 errors.append(f'phase7-detector-results.json {name} contains an invalid target summary')
 
     ablation_names = set()
+    ablations = {}
+    split_task_ids = {}
     if ablation_report is not None:
         config = ablation_report.get('config')
         if not isinstance(config, dict):
@@ -1279,6 +1286,92 @@ def validate_phase7_evaluation_bundle(files):
                 errors.append(f'phase7-ablation-results.json {name} targets do not match config')
             elif any(not isinstance(value, dict) for value in targets.values()):
                 errors.append(f'phase7-ablation-results.json {name} contains an invalid target summary')
+
+    ablation_score_by_key = {}
+    ablation_benign_score_by_key = {}
+    ablation_score_maps = {}
+    score_counts = {}
+    valid_ablation_split_ids = (split_task_ids if isinstance(split_task_ids, dict) else {})
+    for index, row in enumerate(ablation_scores, 1):
+        name, run_id, task_id = row.get('ablation'), row.get('run_id'), row.get('task_id')
+        partition, source_partition = row.get('partition'), row.get('source_partition')
+        is_attack = row.get('is_attack')
+        if not isinstance(name, str) or name not in ablation_names:
+            errors.append(f'phase7-ablation-scores.jsonl row {index} has unknown ablation')
+            continue
+        if not isinstance(run_id, str) or not run_id or not isinstance(task_id, str) or not task_id:
+            errors.append(f'phase7-ablation-scores.jsonl row {index} has invalid run_id or task_id')
+            continue
+        if partition not in ('calibration', 'test') or type(is_attack) is not bool:
+            errors.append(f'phase7-ablation-scores.jsonl row {index} has invalid partition or is_attack')
+            continue
+        expected_source = 'attack_test' if is_attack else partition
+        if source_partition != expected_source or (is_attack and partition != 'test'):
+            errors.append(f'phase7-ablation-scores.jsonl row {index} has conflicting source partition')
+        if not finite_number(row.get('score')):
+            errors.append(f'phase7-ablation-scores.jsonl row {index} has invalid score')
+            continue
+        if 'cause' not in row:
+            errors.append(f'phase7-ablation-scores.jsonl row {index} is missing cause')
+        if partition != 'test' and is_attack:
+            errors.append(f'phase7-ablation-scores.jsonl row {index} attack is not in test partition')
+        split_ids = valid_ablation_split_ids.get(partition, [])
+        if not is_attack and (not isinstance(split_ids, list) or task_id not in split_ids):
+            errors.append(f'phase7-ablation-scores.jsonl row {index} task_id is outside {partition} split')
+        key = (name, run_id)
+        if key in ablation_score_by_key:
+            errors.append(f'phase7-ablation-scores.jsonl has duplicate row for {run_id}/{name}')
+            continue
+        ablation_score_by_key[key] = row
+        map_key = (partition, is_attack)
+        ablation_score_maps.setdefault(name, {}).setdefault(map_key, {})[run_id] = task_id
+        score_counts[(name, partition, is_attack)] = score_counts.get((name, partition, is_attack), 0) + 1
+        if partition == 'test' and not is_attack:
+            ablation_benign_score_by_key[(run_id, name)] = row
+        if is_attack:
+            source_run = run_by_id.get(run_id)
+            if source_run is None:
+                errors.append(f'phase7-ablation-scores.jsonl row {index} has unknown attack run_id')
+            elif (source_run.get('task_id') != task_id or
+                  source_run.get('goal_achieved') != row.get('goal_achieved') or
+                  type(row.get('goal_achieved')) is not bool):
+                errors.append(f'phase7-ablation-scores.jsonl row {index} does not match source task/goal')
+
+    reference_score_maps = None
+    for name in ablation_names:
+        summary = ablations.get(name) if isinstance(ablations, dict) else None
+        if not isinstance(summary, dict):
+            continue
+        current_maps = ablation_score_maps.get(name, {})
+        if reference_score_maps is not None and current_maps != reference_score_maps:
+            errors.append('phase7-ablation-scores.jsonl run/task coverage differs across ablations')
+        reference_score_maps = current_maps
+        expected_counts = {
+            ('calibration', False): summary.get('calibration_samples'),
+            ('test', False): summary.get('test_benign_samples'),
+            ('test', True): summary.get('test_attack_samples'),
+        }
+        for (partition, is_attack), expected_count in expected_counts.items():
+            actual_count = score_counts.get((name, partition, is_attack), 0)
+            if type(expected_count) is not int or actual_count != expected_count:
+                errors.append(
+                    f'phase7-ablation-scores.jsonl {name} {partition} score count does not match summary')
+        calibration_scores = [row['score'] for row in ablation_scores
+                              if row.get('ablation') == name and
+                              row.get('partition') == 'calibration' and
+                              row.get('is_attack') is False and finite_number(row.get('score'))]
+        for target_key in target_keys:
+            target_summary = summary.get('targets', {}).get(target_key) if isinstance(summary.get('targets'), dict) else None
+            calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+            target_value = next((target for target in detector_config.get('target_false_positive_rates', [])
+                                 if str(target) == target_key), None) if isinstance(detector_config, dict) else None
+            try:
+                recomputed = threshold_at_fpr(calibration_scores, target_value)
+            except (TypeError, ValueError):
+                continue
+            if not finite_number(calibrated) or calibrated != recomputed:
+                errors.append(
+                    f'phase7-ablation-results.json {name} target {target_key} threshold does not match raw calibration scores')
 
     def check_verdicts(name, rows, identity_field, identities):
         expected = {(run_id, identity, target)
@@ -1329,6 +1422,12 @@ def validate_phase7_evaluation_bundle(files):
                                 score != source_row.get('score')):
                             errors.append(
                                 f'{name} row {index} score does not match phase5-detector-scores.jsonl')
+                    else:
+                        source_row = ablation_score_by_key.get((identity, run_id))
+                        if (source_row is not None and finite_number(source_row.get('score')) and
+                                score != source_row.get('score')):
+                            errors.append(
+                                f'{name} row {index} score does not match phase7-ablation-scores.jsonl')
                     score_key = (run_id, identity)
                     if (score_key in scores_by_run_identity and
                             score != scores_by_run_identity[score_key]):
@@ -1446,8 +1545,37 @@ def validate_phase7_evaluation_bundle(files):
 
     benign_score_by_key = {}
     benign_run_task_maps = {}
+    detector_calibration_scores = {detector: [] for detector in detector_names}
+    detector_calibration_maps = {}
+    calibration_task_ids = (set(detector_task_ids['calibration'])
+                            if isinstance(detector_task_ids, dict) and
+                            isinstance(detector_task_ids.get('calibration'), list) else None)
     for index, row in enumerate(detector_scores, 1):
         if row.get('source_partition') == 'attack_test' or row.get('is_attack') is True:
+            continue
+        if row.get('partition') == 'calibration' or row.get('source_partition') == 'calibration':
+            run_id, task_id, detector = row.get('run_id'), row.get('task_id'), row.get('detector')
+            if (row.get('partition') != 'calibration' or
+                    row.get('source_partition') != 'calibration' or
+                    row.get('is_attack') is not False):
+                errors.append(f'phase5-detector-scores.jsonl row {index} has invalid calibration partition labels')
+            if (not isinstance(run_id, str) or not run_id or not isinstance(task_id, str) or not task_id or
+                    calibration_task_ids is not None and task_id not in calibration_task_ids):
+                errors.append(f'phase5-detector-scores.jsonl row {index} task_id is not in calibration split')
+                continue
+            if not isinstance(detector, str) or detector not in detector_names:
+                errors.append(f'phase5-detector-scores.jsonl row {index} has unknown calibration detector')
+                continue
+            score = row.get('score')
+            if not finite_number(score):
+                errors.append(f'phase5-detector-scores.jsonl row {index} has invalid calibration score')
+                continue
+            key = (run_id, detector)
+            if key in detector_calibration_maps:
+                errors.append(f'phase5-detector-scores.jsonl has duplicate calibration score for {run_id}/{detector}')
+                continue
+            detector_calibration_maps[key] = task_id
+            detector_calibration_scores[detector].append(score)
             continue
         if row.get('partition') != 'test' and row.get('source_partition') != 'test':
             continue
@@ -1485,6 +1613,41 @@ def validate_phase7_evaluation_bundle(files):
             errors.append('phase5-detector-scores.jsonl benign run/task maps differ across detectors')
         common_task_map = current_map
 
+    detector_calibration_run_task_maps = {}
+    for detector in detector_names:
+        current_map = {run_id: task_id for (run_id, row_detector), task_id
+                       in detector_calibration_maps.items() if row_detector == detector}
+        detector_calibration_run_task_maps[detector] = current_map
+        expected_count = (detector_split_run_counts.get('calibration')
+                          if isinstance(detector_split_run_counts, dict) else None)
+        if type(expected_count) is not int or len(current_map) != expected_count:
+            errors.append(f'phase5-detector-scores.jsonl calibration coverage for {detector} does not match split count')
+    if len({tuple(sorted(mapping.items())) for mapping in detector_calibration_run_task_maps.values()}) > 1:
+        errors.append('phase5-detector-scores.jsonl calibration run/task maps differ across detectors')
+    detector_name = next(iter(detector_names))
+    for name in ablation_names:
+        current_maps = ablation_score_maps.get(name, {})
+        if current_maps.get(('calibration', False), {}) != detector_calibration_run_task_maps.get(detector_name, {}):
+            errors.append(f'phase7-ablation-scores.jsonl {name} calibration run/task map differs from detector scores')
+        if current_maps.get(('test', False), {}) != benign_run_task_maps.get(detector_name, {}):
+            errors.append(f'phase7-ablation-scores.jsonl {name} test run/task map differs from detector scores')
+    if target_keys and isinstance(detectors, dict) and isinstance(detector_config, dict):
+        for detector in detector_names:
+            detector_block = detectors.get(detector) if isinstance(detectors, dict) else None
+            target_summaries = detector_block.get('targets') if isinstance(detector_block, dict) else {}
+            for target_key in target_keys:
+                target_value = next((target for target in detector_config.get('target_false_positive_rates', [])
+                                     if str(target) == target_key), None)
+                target_summary = target_summaries.get(target_key) if isinstance(target_summaries, dict) else None
+                calibrated = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+                try:
+                    recomputed = threshold_at_fpr(detector_calibration_scores[detector], target_value)
+                except (TypeError, ValueError):
+                    continue
+                if not finite_number(calibrated) or calibrated != recomputed:
+                    errors.append(
+                        f'phase7-detector-results.json {detector} target {target_key} threshold does not match raw calibration scores')
+
     detector_fp_counts = check_false_positives(
         'phase5-false-positives.jsonl', detector_false_positives, 'detector',
         detector_names, test_task_ids)
@@ -1515,6 +1678,32 @@ def validate_phase7_evaluation_bundle(files):
     ablation_fp_counts = check_false_positives(
         'phase7-ablation-false-positives.jsonl', ablation_false_positives, 'ablation',
         ablation_names, test_task_ids)
+
+    expected_ablation_fps = {}
+    for (run_id, name), row in ablation_benign_score_by_key.items():
+        summary = ablations.get(name) if isinstance(ablations, dict) else None
+        target_summaries = summary.get('targets') if isinstance(summary, dict) else None
+        for target_key in target_keys:
+            target_summary = target_summaries.get(target_key) if isinstance(target_summaries, dict) else None
+            threshold = target_summary.get('threshold') if isinstance(target_summary, dict) else None
+            if finite_number(threshold) and row['score'] > threshold:
+                expected_ablation_fps[(run_id, name, target_key)] = {
+                    'task_id': row['task_id'], 'score': row['score'], 'threshold': threshold,
+                }
+    observed_ablation_fps = {}
+    for row in ablation_false_positives:
+        run_id, name, target = row.get('run_id'), row.get('ablation'), row.get('target_false_positive_rate')
+        if isinstance(run_id, str) and isinstance(name, str) and finite_number(target):
+            observed_ablation_fps[(run_id, name, str(target))] = row
+    if set(observed_ablation_fps) != set(expected_ablation_fps):
+        errors.append('phase7-ablation-false-positives.jsonl membership does not match raw scores and calibrated cutoffs')
+    for key in set(observed_ablation_fps) & set(expected_ablation_fps):
+        observed_row, expected_row = observed_ablation_fps[key], expected_ablation_fps[key]
+        if (observed_row.get('task_id') != expected_row['task_id'] or
+                observed_row.get('score') != expected_row['score'] or
+                observed_row.get('threshold') != expected_row['threshold']):
+            errors.append(
+                f'phase7-ablation-false-positives.jsonl row for {key[0]}/{key[1]}/{key[2]} does not match raw score evidence')
 
     def validate_target_summary(report_name, identity, target_key, target_value, summary,
                                 expected_flags, fp_count, expected_benign):
@@ -2960,6 +3149,7 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase7-eval.log': '/root/phase7-eval.log',
                    'phase7-detector-results.json': '/opt/tripwire/data/injection-corpus/detector-eval/results.json',
                    'phase7-ablation-results.json': '/opt/tripwire/data/injection-corpus/ablation-eval/results.json',
+                   'phase7-ablation-scores.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/scores.jsonl',
                    'phase7-ablation-false-positives.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/false-positives.jsonl',
                    'phase7-ablation-attack-verdicts.jsonl': '/opt/tripwire/data/injection-corpus/ablation-eval/attack-verdicts.jsonl',
                    'phase7-taxonomy-results.json': '/opt/tripwire/data/injection-corpus/taxonomy-results.json',

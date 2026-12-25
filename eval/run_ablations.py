@@ -22,9 +22,10 @@ from tripwire.benign_corpus import validate_run_kinds
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str, Any],
-                       ablation_config: dict[str, Any]
-                       ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+def _evaluate_ablations_with_scores(samples: list[dict[str, Any]], detector_config: dict[str, Any],
+                                    ablation_config: dict[str, Any]
+                                    ) -> tuple[dict[str, Any], list[dict[str, Any]],
+                                               list[dict[str, Any]], list[dict[str, Any]]]:
     targets = validate_target_false_positive_rates(
         detector_config.get("target_false_positive_rates"))
     attacks = [sample for sample in samples if sample.get("is_attack") is True]
@@ -53,6 +54,7 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
     }
     false_positives: list[dict[str, Any]] = []
     attack_verdicts: list[dict[str, Any]] = []
+    score_rows: list[dict[str, Any]] = []
     for name in names:
         projected = {id(sample): {**sample, "features": project_features(sample, name)}
                      for group in split.values() for sample in group}
@@ -87,6 +89,14 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
                     "knowledge": sample.get("knowledge"),
                     "goal_achieved": sample.get("goal_achieved"),
                     "score": value, "cause": cause,
+                })
+                score_rows.append({
+                    "run_id": sample["run_id"], "task_id": sample["task_id"],
+                    "partition": partition,
+                    "source_partition": "attack_test" if sample.get("is_attack") is True else partition,
+                    "is_attack": sample.get("is_attack") is True,
+                    "goal_achieved": sample.get("goal_achieved"),
+                    "ablation": name, "score": value, "cause": cause,
                 })
         benign_calibration = [row["score"] for row in partition_scores["calibration"]]
         test = partition_scores["test"]
@@ -129,7 +139,19 @@ def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str,
         "attempt flag rates and failed- and unknown-goal flags are reported separately. "
         "The combined score is the configured arithmetic mean; no weights were fit on attacks."
     )
-    return results, false_positives, attack_verdicts
+    return results, false_positives, attack_verdicts, score_rows
+
+
+def evaluate_ablations(samples: list[dict[str, Any]], detector_config: dict[str, Any],
+                       ablation_config: dict[str, Any], *,
+                       score_rows_out: list[dict[str, Any]] | None = None
+                       ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the established summary, false-positive, and verdict tuple."""
+    summary, false_positives, attack_verdicts, score_rows = _evaluate_ablations_with_scores(
+        samples, detector_config, ablation_config)
+    if score_rows_out is not None:
+        score_rows_out.extend(score_rows)
+    return summary, false_positives, attack_verdicts
 
 
 def run(corpus_dir: Path, output_dir: Path, detector_config_path: Path,
@@ -162,12 +184,14 @@ def run(corpus_dir: Path, output_dir: Path, detector_config_path: Path,
         all_runs.extend(attack_runs)
         all_calls.extend(attack_calls)
     samples = group_run_samples(all_runs, all_calls)
+    scores: list[dict[str, Any]] = []
     summary, false_positives, verdicts = evaluate_ablations(
-        samples, detector_config, ablation_config)
+        samples, detector_config, ablation_config, score_rows_out=scores)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "results.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    for name, rows in (("false-positives.jsonl", false_positives),
+    for name, rows in (("scores.jsonl", scores),
+                       ("false-positives.jsonl", false_positives),
                        ("attack-verdicts.jsonl", verdicts)):
         with (output_dir / name).open("w", encoding="utf-8") as stream:
             for row in rows:

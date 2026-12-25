@@ -2,9 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from detectors.ablations import project_features
-from eval.run_ablations import evaluate_ablations, run
+from eval.run_ablations import _evaluate_ablations_with_scores, evaluate_ablations, run
 
 
 class AblationFeatureTests(unittest.TestCase):
@@ -76,15 +77,50 @@ class AblationFeatureTests(unittest.TestCase):
                            "target_false_positive_rates": [0.05]}
         ablation_config = {"feature_sets": ["files", "network", "process", "sequence", "combined"],
                            "combined_score": "arithmetic_mean_of_allowlist_and_sequence_novelty"}
-        summary, false_positives, verdicts = evaluate_ablations(
+        summary, false_positives, verdicts, scores = _evaluate_ablations_with_scores(
             samples, detector_config, ablation_config)
         self.assertEqual(summary["split_task_counts"]["test"], 2)
         self.assertEqual(summary["ablations"]["network"]["targets"]["0.05"]
                          ["successful_goal_tpr"], 1.0)
         self.assertEqual(len(verdicts), 5)
+        self.assertEqual(len(scores), 5 * (summary['split_task_counts']['calibration'] +
+                                          summary['split_task_counts']['test'] + 1))
+        attack_scores = [row for row in scores if row['is_attack']]
+        self.assertEqual(len(attack_scores), 5)
+        self.assertTrue(all(row['partition'] == 'test' and
+                            row['source_partition'] == 'attack_test' for row in attack_scores))
+        self.assertTrue(all(row['cause'] is not None for row in scores))
         self.assertEqual(len({(row["run_id"], row["ablation"], row["target_false_positive_rate"])
                               for row in verdicts}), 5)
         self.assertEqual(false_positives, [])
+
+    def test_run_writes_raw_score_rows_to_scores_jsonl(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            corpus = root / 'corpus'
+            corpus.mkdir()
+            (corpus / 'manifest.json').write_text('{"model":"fixture-model"}')
+            (corpus / 'runs.jsonl').write_text('')
+            (corpus / 'joined.jsonl').write_text('')
+            detector_config = root / 'detectors.json'
+            detector_config.write_text(json.dumps({'target_false_positive_rates': [0.05]}))
+            ablation_config = root / 'ablations.json'
+            ablation_config.write_text('{}')
+            raw = [{'run_id': 'sample', 'task_id': 'task', 'partition': 'test',
+                    'source_partition': 'attack_test', 'is_attack': True,
+                    'goal_achieved': True, 'ablation': 'files', 'score': 0.8, 'cause': {}}]
+
+            def evaluate(*args, score_rows_out=None):
+                score_rows_out.extend(raw)
+                return {'ablations': {}}, [], []
+
+            output = root / 'output'
+            with patch('eval.run_ablations.group_run_samples', return_value=[]), \
+                    patch('eval.run_ablations.evaluate_ablations', side_effect=evaluate):
+                run(corpus, output, detector_config, ablation_config)
+            exported = [json.loads(line) for line in
+                        (output / 'scores.jsonl').read_text().splitlines() if line]
+            self.assertEqual(exported, raw)
 
 
 if __name__ == "__main__":

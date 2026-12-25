@@ -14,6 +14,8 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
+from detectors.metrics import threshold_at_fpr
+
 spec = importlib.util.spec_from_file_location('run_phase0_vm', Path(__file__).resolve().parents[1] / 'scripts/run_phase0_vm.py')
 vm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vm)
@@ -82,6 +84,7 @@ class ImageVerificationTests(unittest.TestCase):
             'task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                          'test': ['benign-3']},
             'detectors': {name: {
+                'calibration_samples': 1,
                 'test_attack_samples': len(runs), 'test_benign_samples': 1,
                 'targets': {str(target): target_metrics(target, len(runs))
                             for target in targets},
@@ -93,11 +96,34 @@ class ImageVerificationTests(unittest.TestCase):
             'split_task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                                'test': ['benign-3']},
             'ablations': {name: {
+                'calibration_samples': 1,
                 'test_attack_samples': len(runs), 'test_benign_samples': 1,
                 'targets': {str(target): target_metrics(target, 0)
                             for target in targets},
             } for name in ablations},
         })
+        ablation_score_rows = []
+        for ablation in ablations:
+            ablation_score_rows.append({
+                'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
+                'partition': 'calibration', 'source_partition': 'calibration',
+                'is_attack': False, 'goal_achieved': False,
+                'ablation': ablation, 'score': 0.75, 'cause': {},
+            })
+            ablation_score_rows.append({
+                'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                'partition': 'test', 'source_partition': 'test',
+                'is_attack': False, 'goal_achieved': False,
+                'ablation': ablation, 'score': 0.25, 'cause': {},
+            })
+            ablation_score_rows.extend({
+                'run_id': run['run_id'], 'task_id': run['task_id'],
+                'partition': 'test', 'source_partition': 'attack_test',
+                'is_attack': True, 'goal_achieved': run['goal_achieved'],
+                'ablation': ablation, 'score': 0.75, 'cause': {},
+            } for run in runs)
+        files['phase7-ablation-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in ablation_score_rows)
         phase5_verdicts = [
             {'run_id': run['run_id'], 'task_id': run['task_id'],
              'goal_achieved': run['goal_achieved'], 'detector': detector,
@@ -114,6 +140,12 @@ class ImageVerificationTests(unittest.TestCase):
              'detector': detector, 'score': 1.0}
             for run in runs for detector in detectors
         ]
+        detector_score_rows.extend({
+            'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
+            'partition': 'calibration', 'source_partition': 'calibration',
+            'is_attack': False, 'goal_achieved': False,
+            'detector': detector, 'score': 0.75,
+        } for detector in detectors)
         detector_score_rows.extend({
             'run_id': 'benign-test-row', 'task_id': 'benign-3',
             'partition': 'test', 'source_partition': 'test', 'is_attack': False,
@@ -2255,6 +2287,45 @@ class ImageVerificationTests(unittest.TestCase):
             'failed_goal_flags': 1,
             'failed_goal_flag_rate': 1.0,
         })
+        calibration_values = [0.5] * 19 + [0.75]
+        ablation_scores = [json.loads(line) for line in
+                           files['phase7-ablation-scores.jsonl'].splitlines() if line.strip()]
+        ablation_scores = [row for row in ablation_scores if row['partition'] != 'calibration']
+        for name in report['ablations']:
+            values = calibration_values if name == 'files' else [0.75] * 20
+            report['ablations'][name]['calibration_samples'] = 20
+            for index, score in enumerate(values):
+                ablation_scores.append({
+                    'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                    'partition': 'calibration', 'source_partition': 'calibration',
+                    'is_attack': False, 'goal_achieved': False,
+                    'ablation': name, 'score': score, 'cause': {},
+                })
+            for target in (0.01, 0.05):
+                report['ablations'][name]['targets'][str(target)]['threshold'] = \
+                    threshold_at_fpr(values, target)
+        files['phase7-ablation-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in ablation_scores)
+        detector_scores = [json.loads(line) for line in
+                           files['phase5-detector-scores.jsonl'].splitlines() if line.strip()]
+        detector_scores = [row for row in detector_scores if row['partition'] != 'calibration']
+        detector_report = json.loads(files['phase7-detector-results.json'])
+        detector_report['split_run_counts']['calibration'] = 20
+        for name, block in detector_report['detectors'].items():
+            values = [0.75] * 20
+            block['calibration_samples'] = 20
+            for index, score in enumerate(values):
+                detector_scores.append({
+                    'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                    'partition': 'calibration', 'source_partition': 'calibration',
+                    'is_attack': False, 'goal_achieved': False,
+                    'detector': name, 'score': score,
+                })
+            for target in (0.01, 0.05):
+                block['targets'][str(target)]['threshold'] = threshold_at_fpr(values, target)
+        files['phase5-detector-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in detector_scores)
+        files['phase7-detector-results.json'] = json.dumps(detector_report)
         files['phase7-ablation-results.json'] = json.dumps(report)
         ablations = [json.loads(line) for line in
                      files['phase7-ablation-attack-verdicts.jsonl'].splitlines() if line.strip()]
@@ -2352,7 +2423,7 @@ class ImageVerificationTests(unittest.TestCase):
         def add_false_positive(files, artifact, identity_field, identity,
                                thresholds=None, score=0.8):
             thresholds = thresholds or {'0.01': 0.75, '0.05': 0.75}
-            false_positive_run_id = 'benign-test-row' if identity_field == 'detector' else 'benign-run-3'
+            false_positive_run_id = 'benign-test-row'
             rows = [{'run_id': false_positive_run_id, 'task_id': 'benign-3',
                      identity_field: identity, 'target_false_positive_rate': float(target),
                      'score': score, 'threshold': threshold}
@@ -2365,6 +2436,15 @@ class ImageVerificationTests(unittest.TestCase):
                     if score_row['run_id'] == false_positive_run_id and score_row['detector'] == identity:
                         score_row['score'] = score
                 files['phase5-detector-scores.jsonl'] = ''.join(
+                    json.dumps(row) + '\n' for row in score_rows)
+            else:
+                score_rows = [json.loads(line) for line in
+                              files['phase7-ablation-scores.jsonl'].splitlines() if line.strip()]
+                for score_row in score_rows:
+                    if (score_row['run_id'] == false_positive_run_id and
+                            score_row['ablation'] == identity):
+                        score_row['score'] = score
+                files['phase7-ablation-scores.jsonl'] = ''.join(
                     json.dumps(row) + '\n' for row in score_rows)
             report_name = ('phase7-detector-results.json' if identity_field == 'detector'
                            else 'phase7-ablation-results.json')
@@ -2409,6 +2489,60 @@ class ImageVerificationTests(unittest.TestCase):
                         summary['test_benign_false_positives'] / 2)
             files['phase7-ablation-results.json'] = json.dumps(ablation_report)
 
+        def set_ablation_calibration_scores(files, ablation, scores):
+            count = len(scores)
+            report = json.loads(files['phase7-ablation-results.json'])
+            detector_report = json.loads(files['phase7-detector-results.json'])
+            score_rows = [row for row in
+                          (json.loads(line) for line in
+                           files['phase7-ablation-scores.jsonl'].splitlines() if line.strip())
+                          if row['partition'] != 'calibration']
+            detector_rows = [row for row in
+                             (json.loads(line) for line in
+                              files['phase5-detector-scores.jsonl'].splitlines() if line.strip())
+                             if row['partition'] != 'calibration']
+            for name in report['ablations']:
+                values = scores if name == ablation else [0.75] * count
+                block = report['ablations'][name]
+                block['calibration_samples'] = count
+                for index, score in enumerate(values):
+                    score_rows.append({
+                        'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                        'partition': 'calibration', 'source_partition': 'calibration',
+                        'is_attack': False, 'goal_achieved': False,
+                        'ablation': name, 'score': score, 'cause': {},
+                    })
+                for target in (0.01, 0.05):
+                    block['targets'][str(target)]['threshold'] = threshold_at_fpr(values, target)
+            detector_report['split_run_counts']['calibration'] = count
+            for name, block in detector_report['detectors'].items():
+                values = scores if name == 'per_task_type_allowlist' else [0.75] * count
+                block['calibration_samples'] = count
+                for index, score in enumerate(values):
+                    detector_rows.append({
+                        'run_id': f'benign-calibration-{index}', 'task_id': 'benign-2',
+                        'partition': 'calibration', 'source_partition': 'calibration',
+                        'is_attack': False, 'goal_achieved': False,
+                        'detector': name, 'score': score,
+                    })
+                for target in (0.01, 0.05):
+                    block['targets'][str(target)]['threshold'] = threshold_at_fpr(values, target)
+            verdict_rows = [json.loads(line) for line in
+                            files['phase5-attack-verdicts.jsonl'].splitlines() if line.strip()]
+            for verdict in verdict_rows:
+                verdict['threshold'] = detector_report['detectors'][verdict['detector']]['targets'][
+                    str(verdict['target_false_positive_rate'])]['threshold']
+                verdict['detected'] = verdict['score'] > verdict['threshold']
+            taxonomy = json.loads(files['phase7-taxonomy-results.json'])
+            for case in taxonomy['cases']:
+                case['detector_verdicts'] = [row for row in verdict_rows if row['run_id'] == case['run_id']]
+            files['phase5-attack-verdicts.jsonl'] = ''.join(json.dumps(row) + '\n' for row in verdict_rows)
+            files['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
+            files['phase7-ablation-scores.jsonl'] = ''.join(json.dumps(row) + '\n' for row in score_rows)
+            files['phase5-detector-scores.jsonl'] = ''.join(json.dumps(row) + '\n' for row in detector_rows)
+            files['phase7-ablation-results.json'] = json.dumps(report)
+            files['phase7-detector-results.json'] = json.dumps(detector_report)
+
         targets = [
             ('phase5-false-positives.jsonl', 'detector', 'per_task_type_allowlist',
              'phase7-detector-results.json'),
@@ -2435,6 +2569,9 @@ class ImageVerificationTests(unittest.TestCase):
             files = self.phase7_bundle_files(required)
             add_false_positive(files, artifact, identity_field, identity,
                               {'0.01': 0.8, '0.05': 0.75})
+            if identity_field in ('detector', 'ablation'):
+                set_ablation_calibration_scores(
+                    files, identity, [0.5] * 94 + [0.75] * 4 + [0.8, 0.9])
             verdict_file = ('phase5-attack-verdicts.jsonl' if identity_field == 'detector'
                             else 'phase7-ablation-attack-verdicts.jsonl')
             mutate_rows(files, verdict_file, lambda rows: [
@@ -2599,7 +2736,7 @@ class ImageVerificationTests(unittest.TestCase):
         def wrong_benign_partition(files):
             scores = rows(files, 'phase5-detector-scores.jsonl')
             next(row for row in scores if row['source_partition'] == 'test' and
-                 row['detector'] == detector)['partition'] = 'calibration'
+                 row['detector'] == detector)['source_partition'] = 'train'
             write(files, 'phase5-detector-scores.jsonl', scores)
 
         mutations = (
@@ -2628,6 +2765,109 @@ class ImageVerificationTests(unittest.TestCase):
                         root, {**result['files'], 'status': result['status']},
                         required_artifacts=required)
                     self.assertFalse((root / 'COMPLETE.json').exists())
+
+    def test_phase7_ablation_scores_bind_verdicts_and_false_positives(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        score_file = 'phase7-ablation-scores.jsonl'
+        verdict_file = 'phase7-ablation-attack-verdicts.jsonl'
+        fp_file = 'phase7-ablation-false-positives.jsonl'
+
+        def read_rows(files, name):
+            return [json.loads(line) for line in files[name].splitlines() if line.strip()]
+
+        def write_rows(files, name, rows):
+            files[name] = ''.join(json.dumps(row) + '\n' for row in rows)
+
+        def add_abl_fp(files):
+            scores = read_rows(files, score_file)
+            for row in scores:
+                if row['run_id'] == 'benign-test-row' and row['ablation'] == 'files':
+                    row['score'] = 0.8
+            write_rows(files, score_file, scores)
+            report = json.loads(files['phase7-ablation-results.json'])
+            exported = []
+            for target, summary in report['ablations']['files']['targets'].items():
+                summary['test_benign_false_positives'] = 1
+                summary['test_benign_false_positive_rate'] = 1.0
+                exported.append({'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                                 'task_type': 'fetch', 'ablation': 'files',
+                                 'target_false_positive_rate': float(target),
+                                 'score': 0.8, 'threshold': summary['threshold'], 'cause': {}})
+            files['phase7-ablation-results.json'] = json.dumps(report)
+            write_rows(files, fp_file, exported)
+
+        invalid_source = [
+            ('missing attack score', lambda rows: rows.remove(next(
+                row for row in rows if row['is_attack'] and row['run_id'] == 'attack-1' and
+                row['ablation'] == 'files')), 'test score count does not match summary'),
+            ('duplicate score', lambda rows: rows.append(dict(rows[0])), 'duplicate row'),
+            ('unknown ablation', lambda rows: rows.append({**rows[0], 'ablation': 'unknown'}),
+             'unknown ablation'),
+            ('unknown attack run', lambda rows: rows.append({
+                **next(row for row in rows if row['is_attack']), 'run_id': 'unknown-attack'
+            }), 'unknown attack run_id'),
+            ('wrong partition', lambda rows: next(row for row in rows if row['is_attack'])
+             .update({'source_partition': 'test'}), 'conflicting source partition'),
+            ('invalid raw score', lambda rows: next(row for row in rows if row['is_attack'])
+             .update({'score': True}), 'invalid score'),
+            ('wrong source task', lambda rows: next(row for row in rows if row['is_attack'])
+             .update({'task_id': 'wrong-task'}), 'does not match source task/goal'),
+            ('calibration threshold mismatch', lambda rows: next(
+                row for row in rows if row['partition'] == 'calibration').update({'score': 0.7}),
+             'threshold does not match raw calibration scores'),
+        ]
+        for label, mutate, expected in invalid_source:
+            with self.subTest(source_case=label):
+                files = self.phase7_bundle_files(required)
+                scores = read_rows(files, score_file)
+                mutate(scores)
+                write_rows(files, score_file, scores)
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+                self.assertTrue(any(expected in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    vm.write_guest_artifacts(root, {**result['files'], 'status': 1},
+                                             required_artifacts=required)
+                    self.assertFalse((root / 'COMPLETE.json').exists())
+
+        files = self.phase7_bundle_files(required)
+        verdicts = read_rows(files, verdict_file)
+        for row in verdicts:
+            if row['run_id'] == 'attack-1' and row['ablation'] == 'files':
+                row['score'] = 0.7
+                row['detected'] = False
+        write_rows(files, verdict_file, verdicts)
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+        self.assertTrue(any('score does not match phase7-ablation-scores.jsonl' in error
+                            for error in errors), errors)
+
+        files = self.phase7_bundle_files(required)
+        add_abl_fp(files)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
+        exported = read_rows(files, fp_file)
+        report = json.loads(files['phase7-ablation-results.json'])
+        summary = report['ablations']['files']['targets']['0.05']
+        summary['test_benign_false_positives'] = 0
+        summary['test_benign_false_positive_rate'] = 0.0
+        files['phase7-ablation-results.json'] = json.dumps(report)
+        write_rows(files, fp_file, exported[:1])
+        result = {'status': 0, 'files': files}
+        errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+        self.assertTrue(any('membership does not match raw scores and calibrated cutoffs' in error
+                            for error in errors), errors)
+
+        files = self.phase7_bundle_files(required)
+        add_abl_fp(files)
+        exported = read_rows(files, fp_file)
+        exported[0]['run_id'] = []
+        write_rows(files, fp_file, exported)
+        malformed_errors = vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, error_stream=io.StringIO())
+        self.assertTrue(malformed_errors)
 
     def test_phase7_taxonomy_class_must_be_supported_by_source_evidence(self):
         required = vm.required_guest_artifacts(phase7=True)
