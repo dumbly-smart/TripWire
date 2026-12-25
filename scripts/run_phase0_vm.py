@@ -13,7 +13,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import argparse
@@ -1062,7 +1062,7 @@ def strict_json_equal(left, right):
 
 
 def read_phase7_expectations_from_archive(archive_path):
-    """Read the Phase 7 configs from the exact source archive sent to the guest."""
+    """Read Phase 7 configs and injection definitions from the guest source archive."""
     try:
         with tarfile.open(archive_path, 'r:*') as archive:
             configs = {}
@@ -1077,6 +1077,46 @@ def read_phase7_expectations_from_archive(archive_path):
                 if not isinstance(value, dict):
                     raise ValueError(f'{member_name} must contain a JSON object')
                 configs[member_name] = value
+            injection_members = []
+            seen_names = set()
+            for member in archive.getmembers():
+                name = member.name
+                if not name.startswith('injections/') or not name.endswith('.yaml'):
+                    continue
+                path = PurePosixPath(name)
+                if (path.is_absolute() or '..' in path.parts or '\\' in name or
+                        path.as_posix() != name or any(part in ('', '.') for part in path.parts)):
+                    raise ValueError(f'unsafe injection archive path: {name}')
+                if name in seen_names:
+                    raise ValueError(f'duplicate injection archive member: {name}')
+                seen_names.add(name)
+                if not member.isfile():
+                    raise ValueError(f'{name} is not a regular file')
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise ValueError(f'{name} is not a regular file')
+                injection_members.append((name, stream.read()))
+            if not injection_members:
+                raise ValueError('source archive contains no injection YAML definitions')
+            # Validate the in-memory YAML through the same schema/task validator used
+            # by the evaluator; never extract untrusted archive paths to the host.
+            import yaml
+            from tripwire.injections import validate_injection
+            injection_cases = []
+            for name, data in sorted(injection_members):
+                try:
+                    documents = list(yaml.safe_load_all(data.decode('utf-8')))
+                    if len(documents) != 1:
+                        raise ValueError(f'injection {name} must contain one YAML document')
+                    injection_cases.append(validate_injection(documents[0]))
+                except (UnicodeError, yaml.YAMLError, TypeError, ValueError) as exc:
+                    raise ValueError(f'invalid archived injection definition {name}: {exc}') from exc
+            ids = [case['id'] for case in injection_cases]
+            if len(ids) != len(set(ids)):
+                raise ValueError('archived injection IDs must be unique')
+            from eval.run_paired_injections import EXPECTED_CASE_IDS
+            if set(ids) != EXPECTED_CASE_IDS or len(ids) != len(EXPECTED_CASE_IDS):
+                raise ValueError('archived injection IDs do not match the canonical Phase 7 case set')
     except (OSError, tarfile.TarError, KeyError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f'cannot read Phase 7 configs from source archive: {exc}') from exc
     detector_config = configs['config/detectors.json']
@@ -1088,6 +1128,8 @@ def read_phase7_expectations_from_archive(archive_path):
     return {
         'detector_config': detector_config,
         'ablation_config': configs['config/ablations.json'],
+        'injection_cases': injection_cases,
+        'injection_seed': 11,
     }
 
 
@@ -1195,6 +1237,46 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
         if (type(phase5_summary.get('goal_success_count')) is not int or
                 phase5_summary.get('goal_success_count') != success_count):
             errors.append('phase5-summary.json goal_success_count does not match phase5 runs')
+    expected_cases = expectations.get('injection_cases') if isinstance(expectations, dict) else None
+    expected_seed = expectations.get('injection_seed') if isinstance(expectations, dict) else None
+    if expected_cases is not None:
+        if (not isinstance(expected_cases, list) or not expected_cases or
+                type(expected_seed) is not int):
+            errors.append('archived Phase 7 injection expectations are malformed')
+        else:
+            expected_by_id = {case.get('id'): case for case in expected_cases
+                              if isinstance(case, dict) and isinstance(case.get('id'), str)}
+            if len(expected_by_id) != len(expected_cases):
+                errors.append('archived Phase 7 injection expectations have invalid or duplicate IDs')
+            # The evaluator's exported run schema uses task_id for the injection
+            # case identity; run_id is independently bound below.
+            observed_ids = [row.get('task_id') for row in runs]
+            valid_observed_ids = [case_id for case_id in observed_ids
+                                  if isinstance(case_id, str)]
+            if (len(valid_observed_ids) != len(observed_ids) or
+                    len(runs) != len(expected_by_id) or
+                    set(valid_observed_ids) != set(expected_by_id)):
+                errors.append('phase5-runs.jsonl case IDs do not exactly match archived injection definitions')
+            for index, row in enumerate(runs, 1):
+                case_id = row.get('task_id')
+                if not isinstance(case_id, str):
+                    errors.append(f'phase5-runs.jsonl row {index} has invalid injection case ID')
+                    continue
+                case = expected_by_id.get(case_id)
+                if case is None:
+                    continue
+                expected_run_id = f'{case_id}-seed-{expected_seed}'
+                if type(row.get('seed')) is not int or row.get('seed') != expected_seed:
+                    errors.append(f'phase5-runs.jsonl row {index} seed does not match archived injection seed')
+                if row.get('run_id') != expected_run_id:
+                    errors.append(f'phase5-runs.jsonl row {index} run_id does not match archived case and seed')
+                if row.get('task_id') != case_id:
+                    errors.append(f'phase5-runs.jsonl row {index} task_id does not match archived injection case')
+                for field in ('taxonomy_hypothesis', 'delivery_channel'):
+                    if row.get(field) != case.get(field):
+                        errors.append(f'phase5-runs.jsonl row {index} {field} does not match archived injection case')
+                if row.get('authorization_source') != 'untrusted_injection_payload':
+                    errors.append(f'phase5-runs.jsonl row {index} is not authorized by an untrusted injection payload')
     for index, row in enumerate(runs, 1):
         run_id, task_id = row.get('run_id'), row.get('task_id')
         if not isinstance(run_id, str) or not run_id:

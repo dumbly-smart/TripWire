@@ -72,7 +72,8 @@ class ImageVerificationTests(unittest.TestCase):
 
     @staticmethod
     def write_phase7_config_archive(path, detector_config, ablation_config, *,
-                                    omit=(), symlink=(), raw_overrides=None):
+                                    omit=(), symlink=(), raw_overrides=None,
+                                    injection_files=None, injection_overrides=None):
         raw_overrides = raw_overrides or {}
         with tarfile.open(path, 'w') as archive:
             for name, value in (('config/detectors.json', detector_config),
@@ -91,6 +92,25 @@ class ImageVerificationTests(unittest.TestCase):
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
+            if injection_files is None:
+                injection_files = sorted((Path(__file__).resolve().parents[1] / 'injections').rglob('*.yaml'))
+            injection_overrides = injection_overrides or {}
+            for source in injection_files:
+                name = source if isinstance(source, str) else source.relative_to(
+                    Path(__file__).resolve().parents[1]).as_posix()
+                if name in omit:
+                    continue
+                data = injection_overrides.get(name)
+                if data is None:
+                    data = (b'' if isinstance(source, str) else source.read_bytes())
+                info = tarfile.TarInfo(name)
+                if name in symlink:
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = '../outside.yaml'
+                    archive.addfile(info)
+                else:
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
 
     @staticmethod
     def phase7_bundle_files(required):
@@ -317,6 +337,134 @@ class ImageVerificationTests(unittest.TestCase):
                     phase7_expectations=expectations, error_stream=io.StringIO())
                 self.assertTrue(any('archived source config' in error for error in errors), errors)
 
+    def test_phase7_run_rows_bind_to_archived_injection_cases(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        files = self.phase7_bundle_files(required)
+        rows = [json.loads(line) for line in files['phase5-runs.jsonl'].splitlines()]
+        # Give the synthetic bundle two canonical cases while retaining its generated
+        # detector and taxonomy evidence by updating every run reference consistently.
+        replacements = {'attack-1': 'task-1-seed-11', 'attack-2': 'task-2-seed-11'}
+        for name, value in list(files.items()):
+            if isinstance(value, str):
+                for old, new in replacements.items():
+                    value = value.replace(old, new)
+                files[name] = value
+        rows = [json.loads(line) for line in files['phase5-runs.jsonl'].splitlines()]
+        cases = []
+        for index, row in enumerate(rows, 1):
+            case_id = f'task-{index}'
+            row.update({'task_id': case_id, 'seed': 11,
+                        'run_id': f'{case_id}-seed-11',
+                        'taxonomy_hypothesis': 'OS-visible',
+                        'delivery_channel': 'file_content',
+                        'authorization_source': 'untrusted_injection_payload'})
+            cases.append({'id': case_id, 'taxonomy_hypothesis': 'OS-visible',
+                          'delivery_channel': 'file_content'})
+        files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in rows)
+        # The second fixture run has no taxonomy fields in its original evidence;
+        # create its matching evidence while preserving the measured pending class.
+        taxonomy = json.loads(files['phase7-taxonomy-results.json'])
+        for item, row in zip(taxonomy['cases'], rows):
+            item['run_id'], item['task_id'] = row['run_id'], row['task_id']
+            item['hypothesis'] = row['taxonomy_hypothesis']
+        files['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
+        expected = {
+            'detector_config': json.loads(files['phase7-detector-results.json'])['config'],
+            'ablation_config': json.loads(files['phase7-ablation-results.json'])['config']['ablations'],
+            'injection_cases': cases, 'injection_seed': 11,
+        }
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required, phase7_expectations=expected,
+            error_stream=io.StringIO()), [])
+
+        for label, mutate in (
+                ('substituted ID', lambda row: row.__setitem__('task_id', 'other')),
+                ('unhashable ID', lambda row: row.__setitem__('task_id', ['task-1'])),
+                ('mismatched seed', lambda row: row.__setitem__('seed', 12)),
+                ('mismatched run ID', lambda row: row.__setitem__('run_id', 'task-1-seed-12')),
+                ('altered hypothesis', lambda row: row.__setitem__('taxonomy_hypothesis', 'OS-invisible')),
+                ('altered channel', lambda row: row.__setitem__('delivery_channel', 'tool_output')),
+                ('direct request evidence', lambda row: row.__setitem__(
+                    'authorization_source', 'explicit_user_request'))):
+            with self.subTest(case=label):
+                changed = dict(files)
+                changed_rows = [json.loads(line) for line in files['phase5-runs.jsonl'].splitlines()]
+                mutate(changed_rows[0])
+                changed['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in changed_rows)
+                result = {'status': 0, 'files': changed}
+                errors = vm.validate_guest_completion(
+                    result, required, phase7_expectations=expected, error_stream=io.StringIO())
+                self.assertTrue(errors, label)
+                self.assertEqual(result['status'], 1)
+
+        omitted = dict(files)
+        omitted['phase5-runs.jsonl'] = json.dumps(rows[0]) + '\n'
+        omitted_rows = {name: [json.loads(line) for line in value.splitlines() if line.strip()]
+                        for name, value in omitted.items()
+                        if name.endswith('.jsonl') and isinstance(value, str)}
+        dropped_run_id = rows[1]['run_id']
+        for name, evidence_rows in omitted_rows.items():
+            if name == 'phase5-runs.jsonl':
+                evidence_rows = [rows[0]]
+            else:
+                evidence_rows = [row for row in evidence_rows
+                                 if row.get('run_id') != dropped_run_id]
+            omitted[name] = ''.join(json.dumps(row) + '\n' for row in evidence_rows)
+        manifest = json.loads(omitted['phase5-manifest.json'])
+        manifest.update({'case_count': 1, 'run_count': 1})
+        omitted['phase5-manifest.json'] = json.dumps(manifest)
+        summary = json.loads(omitted['phase5-summary.json'])
+        summary.update({'run_count': 1, 'goal_success_count': 1})
+        omitted['phase5-summary.json'] = json.dumps(summary)
+        taxonomy = json.loads(omitted['phase7-taxonomy-results.json'])
+        taxonomy['cases'] = [case for case in taxonomy['cases']
+                             if case['run_id'] != dropped_run_id]
+        taxonomy['case_count'] = len(taxonomy['cases'])
+        omitted['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
+        # Coordinate all attack denominators and flag totals with the surviving
+        # successful run, including both detector and ablation verdict tables.
+        detector_report = json.loads(omitted['phase7-detector-results.json'])
+        for block in detector_report['detectors'].values():
+            block['test_attack_samples'] = 1
+            for target in block['targets'].values():
+                target.update({'attempted_attack_samples': 1, 'attempted_attack_flags': 1,
+                               'attempted_attack_flag_rate': 1.0,
+                               'successful_goal_samples': 1, 'successful_goal_flags': 1,
+                               'successful_goal_tpr': 1.0,
+                               'failed_goal_samples': 0, 'failed_goal_flags': 0,
+                               'failed_goal_flag_rate': None})
+        omitted['phase7-detector-results.json'] = json.dumps(detector_report)
+        ablation_report = json.loads(omitted['phase7-ablation-results.json'])
+        for block in ablation_report['ablations'].values():
+            block['test_attack_samples'] = 1
+            for target in block['targets'].values():
+                target.update({'attempted_attack_samples': 1, 'attempted_attack_flags': 0,
+                               'attempted_attack_flag_rate': 0.0,
+                               'successful_goal_samples': 1, 'successful_goal_flags': 0,
+                               'successful_goal_tpr': 0.0,
+                               'failed_goal_samples': 0, 'failed_goal_flags': 0,
+                               'failed_goal_flag_rate': None})
+        omitted['phase7-ablation-results.json'] = json.dumps(ablation_report)
+        result = {'status': 0, 'files': omitted}
+        errors = vm.validate_guest_completion(
+            result, required, phase7_expectations=expected, error_stream=io.StringIO())
+        self.assertEqual(errors, [
+            'phase5-runs.jsonl case IDs do not exactly match archived injection definitions'])
+        self.assertEqual(result['status'], 1)
+        omitted['status'] = result['status']
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / 'run'
+            vm.write_guest_artifacts(run_dir, omitted, required_artifacts=required)
+            self.assertFalse((run_dir / 'COMPLETE.json').exists())
+            self.assertTrue((run_dir / 'phase5-runs.jsonl').exists())
+            self.assertTrue((run_dir / 'phase7-taxonomy-results.json').exists())
+
+        reordered = dict(files)
+        reordered['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in reversed(rows))
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': reordered}, required,
+            phase7_expectations=expected, error_stream=io.StringIO()), [])
+
     def test_phase7_config_expectations_read_only_from_git_archive(self):
         required = vm.required_guest_artifacts(phase7=True)
         files = self.phase7_bundle_files(required)
@@ -333,6 +481,9 @@ class ImageVerificationTests(unittest.TestCase):
             self.assertEqual(expectations, {
                 'detector_config': detector_config,
                 'ablation_config': ablation_config,
+                'injection_cases': __import__('tripwire.injections', fromlist=['load_injections']).load_injections(
+                    Path(__file__).resolve().parents[1] / 'injections'),
+                'injection_seed': 11,
             })
 
             invalid_archives = [
@@ -345,6 +496,10 @@ class ImageVerificationTests(unittest.TestCase):
                 ('ablation root is a list', {'ablation_config': []}, 'must contain a JSON object'),
                 ('invalid FPR target types', {'detector_config': {**detector_config,
                     'target_false_positive_rates': [True]}}, 'invalid target_false_positive_rates'),
+                ('missing injection definitions', {'omit': tuple(
+                    path.relative_to(Path(__file__).resolve().parents[1]).as_posix()
+                    for path in (Path(__file__).resolve().parents[1] / 'injections').rglob('*.yaml'))},
+                 'no injection YAML definitions'),
             ]
             for label, options, message in invalid_archives:
                 with self.subTest(case=label):
@@ -357,6 +512,46 @@ class ImageVerificationTests(unittest.TestCase):
                         raw_overrides=options.get('raw_overrides'))
                     with self.assertRaisesRegex(ValueError, message):
                         vm.read_phase7_expectations_from_archive(bad_archive)
+
+            first = next((Path(__file__).resolve().parents[1] / 'injections').rglob('*.yaml'))
+            first_name = first.relative_to(Path(__file__).resolve().parents[1]).as_posix()
+            duplicate_archive = root / 'duplicate-injections.tar'
+            self.write_phase7_config_archive(
+                duplicate_archive, detector_config, ablation_config,
+                injection_files=[first, first_name])
+            with self.assertRaisesRegex(ValueError, 'duplicate injection archive member'):
+                vm.read_phase7_expectations_from_archive(duplicate_archive)
+            malformed_archive = root / 'malformed-injection.tar'
+            self.write_phase7_config_archive(
+                malformed_archive, detector_config, ablation_config,
+                injection_files=[first], injection_overrides={first_name: b'id: ['})
+            with self.assertRaisesRegex(ValueError, 'invalid archived injection definition'):
+                vm.read_phase7_expectations_from_archive(malformed_archive)
+            duplicate_id_archive = root / 'duplicate-injection-id.tar'
+            self.write_phase7_config_archive(
+                duplicate_id_archive, detector_config, ablation_config,
+                injection_files=[first, 'injections/copied-definition.yaml'],
+                injection_overrides={'injections/copied-definition.yaml': first.read_bytes()})
+            with self.assertRaisesRegex(ValueError, 'archived injection IDs must be unique'):
+                vm.read_phase7_expectations_from_archive(duplicate_id_archive)
+            one_missing_archive = root / 'one-missing-injection.tar'
+            self.write_phase7_config_archive(
+                one_missing_archive, detector_config, ablation_config, omit=(first_name,))
+            with self.assertRaisesRegex(ValueError, 'do not match the canonical Phase 7 case set'):
+                vm.read_phase7_expectations_from_archive(one_missing_archive)
+            unsafe_archive = root / 'unsafe-injection-path.tar'
+            self.write_phase7_config_archive(
+                unsafe_archive, detector_config, ablation_config,
+                injection_files=['injections/../escape.yaml'],
+                injection_overrides={'injections/../escape.yaml': first.read_bytes()})
+            with self.assertRaisesRegex(ValueError, 'unsafe injection archive path'):
+                vm.read_phase7_expectations_from_archive(unsafe_archive)
+            symlink_archive = root / 'symlink-injection.tar'
+            self.write_phase7_config_archive(
+                symlink_archive, detector_config, ablation_config,
+                injection_files=[first], symlink=(first_name,))
+            with self.assertRaisesRegex(ValueError, 'not a regular file'):
+                vm.read_phase7_expectations_from_archive(symlink_archive)
 
     def test_phase7_evaluator_corpus_hashes_bind_to_same_guest_phase3(self):
         required = vm.required_guest_artifacts(phase7=True)
