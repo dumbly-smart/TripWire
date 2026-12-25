@@ -37,6 +37,35 @@ def open_pax_archive(path, commit=ARCHIVE_COMMIT):
 
 class ImageVerificationTests(unittest.TestCase):
     @staticmethod
+    def phase3_corpus_fixture():
+        from eval.validate_benign_archive import validate_bundle
+        archived = {
+            'manifest.json': json.dumps({
+                'run_count': 1, 'success_count': 1, 'model': 'fixture-model',
+                'model_runtime': 'test', 'generation': {'temperature': 0},
+            }),
+            'runs.jsonl': json.dumps({
+                'run_id': 'task-a-seed-11', 'task_id': 'task-a', 'seed': 11,
+                'success': True, 'model': 'fixture-model',
+            }) + '\n',
+            'calls.jsonl': '',
+            'events.jsonl': '',
+            'joined.jsonl': '',
+            'orphan-events.jsonl': '',
+            'corpus-summary.json': json.dumps({
+                'run_count': 1, 'tool_call_count': 0, 'success_count': 1,
+                'join_metrics': {'event_count': 0, 'stats_records': 0,
+                                 'assigned_events': 0, 'orphan_events': 0,
+                                 'ambiguous_events': 0},
+                'stats_record_count': 0, 'dropped_events': 0,
+            }),
+        }
+        errors, manifest = validate_bundle(archived)
+        if errors:
+            raise AssertionError(errors)
+        return archived, manifest
+
+    @staticmethod
     def write_phase7_config_archive(path, detector_config, ablation_config, *,
                                     omit=(), symlink=(), raw_overrides=None):
         raw_overrides = raw_overrides or {}
@@ -215,6 +244,17 @@ class ImageVerificationTests(unittest.TestCase):
                                           and run.get('observed_event_classes') else 'pending')}
                       for run in runs],
         })
+        fixture_corpus_path = '/opt/tripwire/data/phase3-corpus-fixture123456'
+        fixture_inputs = {
+            'manifest.json': '{"run_count":1}\n',
+            'runs.jsonl': '{"run_id":"benign-fixture"}\n',
+            'joined.jsonl': '{"run_id":"benign-fixture","calls":[]}\n',
+        }
+        files['phase5-benign-corpus-path.txt'] = fixture_corpus_path + '\n'
+        files['phase5-benign-corpus-inputs.json'] = json.dumps({
+            'corpus_path': fixture_corpus_path,
+            'sha256': vm.sha256_text_artifacts(fixture_inputs),
+        })
         return files
 
     def test_phase7_config_reports_bind_to_archived_source_expectations(self):
@@ -300,6 +340,226 @@ class ImageVerificationTests(unittest.TestCase):
                         raw_overrides=options.get('raw_overrides'))
                     with self.assertRaisesRegex(ValueError, message):
                         vm.read_phase7_expectations_from_archive(bad_archive)
+
+    def test_phase7_evaluator_corpus_hashes_bind_to_same_guest_phase3(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        corpus_path = '/opt/tripwire/data/phase3-corpus-abc123def456'
+        source = {
+            'phase3-manifest.json': '{"run_count":2}\n',
+            'phase3-runs.jsonl': '{"run_id":"seed-1"}\n{"run_id":"seed-2"}\n',
+            'phase3-joined.jsonl': '{"run_id":"seed-1","calls":[]}\n{"run_id":"seed-2","calls":[]}\n',
+        }
+        mapped = {'manifest.json': source['phase3-manifest.json'],
+                  'runs.jsonl': source['phase3-runs.jsonl'],
+                  'joined.jsonl': source['phase3-joined.jsonl']}
+        expectations = {'source': 'same_guest_phase3', 'corpus_path': corpus_path}
+        files = self.phase7_bundle_files(required)
+        files.update(source)
+        files['phase5-benign-corpus-path.txt'] = corpus_path + '\n'
+        files['phase5-benign-corpus-inputs.json'] = json.dumps({
+            'corpus_path': corpus_path, 'sha256': vm.sha256_text_artifacts(mapped)})
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required,
+            phase7_corpus_expectations=expectations, error_stream=io.StringIO()), [])
+
+        mutations = [
+            ('stale canonical corpus path', lambda f: f.__setitem__(
+                'phase5-benign-corpus-path.txt', '/opt/tripwire/data/phase3-corpus\\n')),
+            ('input record path mismatch', lambda f: (lambda record: (
+                record.__setitem__('corpus_path', '/opt/tripwire/data/phase3-corpus'),
+                f.__setitem__('phase5-benign-corpus-inputs.json', json.dumps(record))))(
+                    json.loads(f['phase5-benign-corpus-inputs.json']))),
+            ('substituted runs bytes', lambda f: (lambda record: (
+                record['sha256'].__setitem__('runs.jsonl', '0' * 64),
+                f.__setitem__('phase5-benign-corpus-inputs.json', json.dumps(record))))(
+                    json.loads(f['phase5-benign-corpus-inputs.json']))),
+            ('substituted joined bytes with same IDs and counts', lambda f: (lambda record: (
+                record['sha256'].__setitem__('joined.jsonl', 'f' * 64),
+                f.__setitem__('phase5-benign-corpus-inputs.json', json.dumps(record))))(
+                    json.loads(f['phase5-benign-corpus-inputs.json']))),
+            ('missing input hash record', lambda f: f.pop('phase5-benign-corpus-inputs.json')),
+            ('malformed input hash record', lambda f: f.__setitem__(
+                'phase5-benign-corpus-inputs.json', '{broken')),
+            ('null input record', lambda f: f.__setitem__(
+                'phase5-benign-corpus-inputs.json', 'null')),
+            ('list input record', lambda f: f.__setitem__(
+                'phase5-benign-corpus-inputs.json', '[]')),
+            ('numeric input record', lambda f: f.__setitem__(
+                'phase5-benign-corpus-inputs.json', '0')),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                changed = self.phase7_bundle_files(required)
+                changed.update(source)
+                changed['phase5-benign-corpus-path.txt'] = corpus_path + '\n'
+                changed['phase5-benign-corpus-inputs.json'] = json.dumps({
+                    'corpus_path': corpus_path, 'sha256': vm.sha256_text_artifacts(mapped)})
+                mutate(changed)
+                result = {'status': 0, 'files': changed}
+                errors = vm.validate_guest_completion(
+                    result, required, phase7_corpus_expectations=expectations,
+                    error_stream=io.StringIO())
+                self.assertTrue(any('Phase 3 corpus' in error or 'evaluator input hashes' in error or
+                                    'input record' in error or 'inputs.json' in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                archive = Path(directory)
+                vm.write_guest_artifacts(archive, {**changed, 'status': 1},
+                                         required_artifacts=required, complete=False)
+                self.assertFalse((archive / 'COMPLETE.json').exists())
+
+    def test_phase7_backing_corpus_resolves_only_from_accepted_immutable_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            vm_dir = Path(directory)
+            base_disk = vm_dir / 'guest-phase3.qcow2'
+            base_disk.touch()
+            relative = 'data/phase3-corpus-abc123def456'
+            run_id = base_disk.stem
+            run_logs = vm_dir / 'runs' / run_id
+            run_logs.mkdir(parents=True)
+            archived, archive_manifest = self.phase3_corpus_fixture()
+            artifact_names = {
+                'manifest.json': 'phase3-manifest.json',
+                'runs.jsonl': 'phase3-runs.jsonl',
+                'calls.jsonl': 'phase3-calls.jsonl',
+                'events.jsonl': 'phase3-events.jsonl',
+                'joined.jsonl': 'phase3-joined.jsonl',
+                'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+                'corpus-summary.json': 'phase3-summary.json',
+            }
+            texts = {artifact_names[name]: value for name, value in archived.items()}
+            texts['phase3-archive-manifest.json'] = json.dumps(archive_manifest)
+            vm.write_guest_artifacts(
+                run_logs, {**texts, 'status': 0},
+                required_artifacts=set(texts), complete=True)
+            provenance = {
+                'run_id': run_id, 'phase3': True, 'phase3_run_dir': relative,
+                'source_archive_sha256': 'a' * 64,
+            }
+            vm.write_provenance(vm_dir, base_disk, provenance)
+            (vm_dir / 'data' / 'phase3-corpus').mkdir(parents=True)
+            identity = vm.accepted_backing_phase3_corpus(vm_dir, base_disk)
+            self.assertEqual(identity['corpus_path'], '/opt/tripwire/' + relative)
+            self.assertEqual(identity['source'], 'accepted_backing_run')
+            self.assertEqual(identity['backing_run_id'], run_id)
+            self.assertEqual(identity['sha256'], {
+                name: archive_manifest['files'][name]['sha256']
+                for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')})
+            required = vm.required_guest_artifacts(phase7=True)
+            result_files = self.phase7_bundle_files(required)
+            result_files['phase5-benign-corpus-path.txt'] = identity['corpus_path'] + '\n'
+            result_files['phase5-benign-corpus-inputs.json'] = json.dumps({
+                'corpus_path': identity['corpus_path'], 'sha256': identity['sha256']})
+            self.assertEqual(vm.validate_guest_completion(
+                {'status': 0, 'files': result_files}, required,
+                phase7_corpus_expectations=identity, error_stream=io.StringIO()), [])
+
+            joined_path = run_logs / 'phase3-joined.jsonl'
+            original_joined = joined_path.read_text(encoding='utf-8')
+            altered_joined = original_joined + '\n'
+            joined_path.write_text(altered_joined, encoding='utf-8')
+            altered_hashes = dict(identity['sha256'])
+            altered_hashes['joined.jsonl'] = hashlib.sha256(altered_joined.encode('utf-8')).hexdigest()
+            tampered_files = self.phase7_bundle_files(required)
+            tampered_files['phase5-benign-corpus-path.txt'] = identity['corpus_path'] + '\n'
+            tampered_files['phase5-benign-corpus-inputs.json'] = json.dumps({
+                'corpus_path': identity['corpus_path'], 'sha256': altered_hashes})
+            tampered_errors = vm.validate_guest_completion(
+                {'status': 0, 'files': tampered_files}, required,
+                phase7_corpus_expectations=identity, error_stream=io.StringIO())
+            self.assertTrue(any('evaluator input hashes' in error for error in tampered_errors),
+                            tampered_errors)
+            with self.assertRaisesRegex(ValueError, 'archive is inconsistent'):
+                vm.accepted_backing_phase3_corpus(vm_dir, base_disk)
+            joined_path.write_text(original_joined, encoding='utf-8')
+
+            manifest_path = run_logs / 'phase3-archive-manifest.json'
+            original_archive_manifest = manifest_path.read_text(encoding='utf-8')
+            for replacement, message in ((None, 'missing or malformed'), ('null', 'must be an object'),
+                                         ('{broken', 'missing or malformed')):
+                with self.subTest(archive_manifest=replacement):
+                    if replacement is None:
+                        manifest_path.unlink()
+                    else:
+                        manifest_path.write_text(replacement, encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, message):
+                        vm.accepted_backing_phase3_corpus(vm_dir, base_disk)
+                    manifest_path.write_text(original_archive_manifest, encoding='utf-8')
+            child_disk = vm_dir / 'guest-phase5.qcow2'
+            child_disk.touch()
+            child_logs = vm_dir / 'runs' / child_disk.stem
+            child_logs.mkdir(parents=True)
+            vm.write_guest_artifacts(
+                child_logs, {'status': 0}, required_artifacts=(), complete=True)
+            vm.write_provenance(vm_dir, child_disk, {
+                'run_id': child_disk.stem, 'phase3': False,
+                'source_archive_sha256': 'b' * 64,
+                'base_guest_disk': str(base_disk),
+                'base_guest_provenance': str(vm.provenance_archive_path(vm_dir, base_disk)),
+            })
+            self.assertEqual(vm.accepted_backing_phase3_corpus(vm_dir, child_disk), identity)
+
+            bad_link_disk = vm_dir / 'guest-phase6.qcow2'
+            bad_link_disk.touch()
+            bad_link_logs = vm_dir / 'runs' / bad_link_disk.stem
+            bad_link_logs.mkdir(parents=True)
+            vm.write_guest_artifacts(bad_link_logs, {'status': 0}, complete=True)
+            different_base = vm_dir / 'different-base.qcow2'
+            different_base.touch()
+            vm.write_provenance(vm_dir, bad_link_disk, {
+                'run_id': bad_link_disk.stem, 'phase3': False,
+                'source_archive_sha256': 'c' * 64,
+                'base_guest_disk': str(different_base),
+                'base_guest_provenance': str(vm.provenance_archive_path(vm_dir, base_disk)),
+            })
+            with self.assertRaisesRegex(ValueError, 'does not match linked immutable base provenance'):
+                vm.accepted_backing_phase3_corpus(vm_dir, bad_link_disk)
+
+            mismatch_disk = vm_dir / 'run-name.qcow2'
+            mismatch_disk.touch()
+            mismatch_logs = vm_dir / 'runs' / mismatch_disk.stem
+            mismatch_logs.mkdir(parents=True)
+            vm.write_guest_artifacts(mismatch_logs, {'status': 0}, complete=True)
+            vm.write_provenance(vm_dir, mismatch_disk, {
+                'run_id': 'different-run-id', 'phase3': False,
+                'source_archive_sha256': 'd' * 64,
+                'base_guest_disk': str(base_disk),
+                'base_guest_provenance': str(vm.provenance_archive_path(vm_dir, base_disk)),
+            })
+            with self.assertRaisesRegex(ValueError, 'filename does not match'):
+                vm.accepted_backing_phase3_corpus(vm_dir, mismatch_disk)
+
+            escape_disk = vm_dir / 'guest-escape.qcow2'
+            escape_disk.touch()
+            (vm_dir / 'runs').mkdir(exist_ok=True)
+            outside_logs = vm_dir / 'outside-run-logs'
+            outside_logs.mkdir()
+            vm.write_guest_artifacts(outside_logs, {'status': 0}, complete=True)
+            (vm_dir / 'runs' / escape_disk.stem).symlink_to(outside_logs, target_is_directory=True)
+            vm.write_provenance(vm_dir, escape_disk, {
+                'run_id': escape_disk.stem, 'phase3': False,
+                'source_archive_sha256': 'e' * 64,
+                'base_guest_disk': str(base_disk),
+                'base_guest_provenance': str(vm.provenance_archive_path(vm_dir, base_disk)),
+            })
+            with self.assertRaisesRegex(ValueError, 'escapes the VM runs directory'):
+                vm.accepted_backing_phase3_corpus(vm_dir, escape_disk)
+
+            missing_base = vm_dir / 'unprovenanced.qcow2'
+            missing_base.touch()
+            with self.assertRaisesRegex(ValueError, 'lacks immutable provenance'):
+                vm.accepted_backing_phase3_corpus(vm_dir, missing_base)
+
+            broken_ref = vm.provenance_archive_path(vm_dir, missing_base)
+            broken_ref.write_text('{broken', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'missing or malformed'):
+                vm.accepted_backing_phase3_corpus(vm_dir, missing_base)
+
+            no_marker_disk = vm_dir / 'no-marker.qcow2'
+            no_marker_disk.touch()
+            vm.write_provenance(vm_dir, no_marker_disk, {
+                **provenance, 'run_id': no_marker_disk.stem})
+            with self.assertRaisesRegex(ValueError, 'no valid completion marker'):
+                vm.accepted_backing_phase3_corpus(vm_dir, no_marker_disk)
 
     def test_archive_accepts_one_git_directory_slash_and_rejects_noncanonical_names(self):
         import io

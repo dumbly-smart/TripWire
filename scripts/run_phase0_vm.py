@@ -53,7 +53,7 @@ GUEST_ARTIFACT_NAMES = (
     'phase3-orphan-events.jsonl', 'phase3-egress-lockdown.log',
     'phase3-agent-account.log', 'phase3-loader.log', 'phase3-runner.log',
     'phase5-agent-account.log', 'phase5-injections.log', 'phase5-manifest.json',
-    'phase5-benign-corpus-path.txt',
+    'phase5-benign-corpus-path.txt', 'phase5-benign-corpus-inputs.json',
     'phase5-summary.json', 'phase5-runs.jsonl', 'phase5-calls.jsonl',
     'phase5-events.jsonl', 'phase5-joined.jsonl', 'phase5-join-report.json',
     'phase5-canary-receipts.jsonl', 'phase5-egress-lockdown.log',
@@ -153,6 +153,8 @@ def required_guest_artifacts(*, phase3=False, phase5=False, phase6=False, phase7
                          'phase6-false-positives.jsonl', 'phase6-attack-verdicts.jsonl'})
     if phase7:
         required.update({'phase7-eval.log', 'phase7-detector-results.json',
+                         'phase5-benign-corpus-path.txt',
+                         'phase5-benign-corpus-inputs.json',
                          'phase5-detector-scores.jsonl',
                          'phase5-attack-verdicts.jsonl',
                          'phase7-ablation-results.json',
@@ -267,6 +269,7 @@ def validate_model_acquisition_bundle(files, *, model_config, guest_memory_mib,
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
                               require_positive_controls=False,
                               phase7_expectations=None,
+                              phase7_corpus_expectations=None,
                               phase3_expectations=None,
                               phase5_expectations=None,
                               paired_expectations=None,
@@ -312,7 +315,8 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
             files, **model_acquisition_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
         errors.extend(validate_phase7_evaluation_bundle(
-            files, expectations=phase7_expectations))
+            files, expectations=phase7_expectations,
+            corpus_expectations=phase7_corpus_expectations))
     if errors:
         print('Guest completion rejected; missing or invalid artifacts: ' +
               ', '.join(errors), file=error_stream, flush=True)
@@ -1087,7 +1091,7 @@ def read_phase7_expectations_from_archive(archive_path):
     }
 
 
-def validate_phase7_evaluation_bundle(files, *, expectations=None):
+def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expectations=None):
     """Validate phase7 summaries and their exported attack evidence as one bundle."""
     errors = []
 
@@ -1130,6 +1134,8 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None):
 
     detector_report = json_object('phase7-detector-results.json')
     ablation_report = json_object('phase7-ablation-results.json')
+    if corpus_expectations is not None:
+        errors.extend(validate_phase7_corpus_inputs(files, corpus_expectations))
     if expectations is not None:
         expected_detector = expectations.get('detector_config') if isinstance(expectations, dict) else None
         expected_ablations = expectations.get('ablation_config') if isinstance(expectations, dict) else None
@@ -2594,6 +2600,176 @@ def base_provenance_reference(vm_dir, base_disk):
     return None
 
 
+def phase3_corpus_path(value):
+    """Return the guest absolute path for a recorded Phase 3 run directory."""
+    if (not isinstance(value, str) or
+            not re.fullmatch(r'data/phase3-corpus-[0-9a-f]{12}', value)):
+        raise ValueError('backing provenance has an invalid Phase 3 corpus path')
+    return f'/opt/tripwire/{value}'
+
+
+def sha256_text_artifacts(artifacts):
+    return {name: hashlib.sha256(artifacts[name].encode('utf-8')).hexdigest()
+            for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')}
+
+
+def accepted_backing_phase3_corpus(vm_dir, base_disk):
+    """Resolve corpus identity only from the accepted disk's immutable run record."""
+    vm_dir = Path(vm_dir).resolve()
+
+    def accepted_record(provenance_path, seen):
+        provenance_path = Path(provenance_path).resolve()
+        if (provenance_path.parent != vm_dir or not provenance_path.name.startswith('provenance-') or
+                not provenance_path.name.endswith('.json')):
+            raise ValueError('backing provenance reference is outside immutable VM provenance records')
+        if provenance_path in seen:
+            raise ValueError('backing provenance chain contains a cycle')
+        if not provenance_path.is_file():
+            raise ValueError(f'accepted base disk lacks immutable provenance: {provenance_path}')
+        seen.add(provenance_path)
+        try:
+            provenance = json.loads(provenance_path.read_text(encoding='utf-8'))
+        except (OSError, TypeError, ValueError) as exc:
+            raise ValueError(f'accepted base disk provenance is missing or malformed: {exc}') from exc
+        if not isinstance(provenance, dict):
+            raise ValueError('accepted base disk provenance is not an object')
+        run_id = provenance.get('run_id')
+        if (not isinstance(run_id, str) or run_id in {'.', '..'} or
+                not re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*', run_id)):
+            raise ValueError('accepted backing provenance has an invalid run_id')
+        if provenance_path.name != f'provenance-{run_id}.json':
+            raise ValueError('accepted provenance filename does not match its run_id and disk stem')
+        if not re.fullmatch(r'[0-9a-f]{64}', str(provenance.get('source_archive_sha256', ''))):
+            raise ValueError('accepted base disk provenance has invalid source archive digest')
+        runs_root_path = vm_dir / 'runs'
+        if runs_root_path.is_symlink():
+            raise ValueError('accepted backing runs directory must not be a symlink')
+        runs_root = runs_root_path.resolve()
+        if runs_root.parent != vm_dir:
+            raise ValueError('accepted backing runs directory escapes the VM directory')
+        run_logs = (runs_root / run_id).resolve()
+        if run_logs.parent != runs_root:
+            raise ValueError('accepted backing run directory escapes the VM runs directory')
+        try:
+            marker = json.loads((run_logs / 'COMPLETE.json').read_text(encoding='utf-8'))
+        except (OSError, TypeError, ValueError) as exc:
+            raise ValueError(f'backing run has no valid completion marker: {exc}') from exc
+        artifacts = marker.get('artifacts') if isinstance(marker, dict) else None
+        if (not isinstance(marker, dict) or type(marker.get('status')) is not int or
+                marker.get('status') != 0 or not isinstance(artifacts, list)):
+            raise ValueError('backing run has not been accepted by a successful completion marker')
+        if provenance.get('phase3') is True:
+            required = {'phase3-manifest.json', 'phase3-runs.jsonl', 'phase3-calls.jsonl',
+                        'phase3-events.jsonl', 'phase3-joined.jsonl',
+                        'phase3-orphan-events.jsonl', 'phase3-summary.json',
+                        'phase3-archive-manifest.json'}
+            if not required.issubset(artifacts):
+                raise ValueError('backing run did not accept the required Phase 3 corpus artifacts')
+            artifact_names = {
+                'manifest.json': 'phase3-manifest.json',
+                'runs.jsonl': 'phase3-runs.jsonl',
+                'calls.jsonl': 'phase3-calls.jsonl',
+                'events.jsonl': 'phase3-events.jsonl',
+                'joined.jsonl': 'phase3-joined.jsonl',
+                'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+                'corpus-summary.json': 'phase3-summary.json',
+            }
+            archived = {}
+            for name, artifact_name in artifact_names.items():
+                try:
+                    archived[name] = (run_logs / artifact_name).read_text(encoding='utf-8')
+                except (OSError, UnicodeError) as exc:
+                    raise ValueError(f'accepted backing run is missing {artifact_name}: {exc}') from exc
+            try:
+                verify_manifest = json.loads(
+                    (run_logs / 'phase3-archive-manifest.json').read_text(encoding='utf-8'))
+            except (OSError, TypeError, ValueError) as exc:
+                raise ValueError(f'accepted backing Phase 3 archive manifest is missing or malformed: {exc}') from exc
+            if not isinstance(verify_manifest, dict):
+                raise ValueError('accepted backing Phase 3 archive manifest must be an object')
+            try:
+                from eval.validate_benign_archive import validate_bundle
+                archive_errors, _ = validate_bundle(
+                    archived, verify_manifest=verify_manifest)
+            except (ImportError, TypeError, ValueError, KeyError) as exc:
+                raise ValueError(f'accepted backing Phase 3 archive validation failed: {exc}') from exc
+            if archive_errors:
+                raise ValueError('accepted backing Phase 3 archive is inconsistent: ' +
+                                 '; '.join(archive_errors))
+            return {
+                'corpus_path': phase3_corpus_path(provenance.get('phase3_run_dir')),
+                'source': 'accepted_backing_run',
+                'backing_run_id': run_id,
+                'sha256': {name: verify_manifest['files'][name]['sha256']
+                           for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')},
+            }
+        reference = provenance.get('base_guest_provenance')
+        if not isinstance(reference, str) or not reference:
+            raise ValueError('accepted backing run provenance has no accepted base provenance link')
+        base_guest_disk = provenance.get('base_guest_disk')
+        if not isinstance(base_guest_disk, str) or not base_guest_disk:
+            raise ValueError('accepted backing provenance is missing base_guest_disk')
+        base_disk_path = Path(base_guest_disk).resolve()
+        if base_disk_path.parent != vm_dir or not base_disk_path.is_file():
+            raise ValueError('base_guest_disk does not identify a disk in the accepted VM directory')
+        reference_path = Path(reference)
+        if not reference_path.is_absolute():
+            reference_path = vm_dir / reference_path
+        expected_reference = provenance_archive_path(vm_dir, base_guest_disk).resolve()
+        if reference_path.resolve() != expected_reference:
+            raise ValueError('base_guest_disk does not match linked immutable base provenance')
+        return accepted_record(reference_path, seen)
+
+    return accepted_record(provenance_archive_path(vm_dir, base_disk), set())
+
+
+def validate_phase7_corpus_inputs(files, expectations):
+    """Bind guest evaluator input hashes and path to a trusted Phase 3 source."""
+    errors = []
+    if not isinstance(expectations, dict):
+        return ['Phase 7 benign corpus expectations are malformed']
+    corpus_path = expectations.get('corpus_path')
+    expected_hashes = expectations.get('sha256')
+    if expectations.get('source') == 'same_guest_phase3':
+        phase3_artifacts = {
+            'manifest.json': files.get('phase3-manifest.json'),
+            'runs.jsonl': files.get('phase3-runs.jsonl'),
+            'joined.jsonl': files.get('phase3-joined.jsonl'),
+        }
+        if any(not isinstance(value, str) for value in phase3_artifacts.values()):
+            errors.append('same-guest Phase 3 corpus artifacts are missing for evaluator binding')
+        else:
+            expected_hashes = sha256_text_artifacts(phase3_artifacts)
+    elif expectations.get('source') != 'accepted_backing_run':
+        errors.append('Phase 7 benign corpus expectations have an unknown source')
+    if (not isinstance(corpus_path, str) or not corpus_path.startswith('/opt/tripwire/data/phase3-corpus-') or
+            not isinstance(expected_hashes, dict) or
+            set(expected_hashes) != {'manifest.json', 'runs.jsonl', 'joined.jsonl'} or
+            any(not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value)
+                for value in expected_hashes.values())):
+        errors.append('Phase 7 benign corpus expectations are incomplete')
+        return errors
+    recorded_path = files.get('phase5-benign-corpus-path.txt')
+    if (not isinstance(recorded_path, str) or
+            recorded_path not in {corpus_path, corpus_path + '\n'}):
+        errors.append('phase5-benign-corpus-path.txt does not match accepted Phase 3 corpus path')
+    record_parsed = True
+    try:
+        record = json.loads(files['phase5-benign-corpus-inputs.json'])
+    except (KeyError, TypeError, ValueError):
+        errors.append('phase5-benign-corpus-inputs.json is missing or malformed')
+        record = None
+        record_parsed = False
+    if record_parsed and not isinstance(record, dict):
+        errors.append('phase5-benign-corpus-inputs.json is not an object')
+    elif record_parsed:
+        if record.get('corpus_path') != corpus_path:
+            errors.append('phase5-benign-corpus-inputs.json path does not match accepted Phase 3 corpus')
+        if record.get('sha256') != expected_hashes:
+            errors.append('phase5 evaluator input hashes do not match accepted Phase 3 corpus archive')
+    return errors
+
+
 def write_provenance(vm_dir, overlay, provenance):
     """Keep an immutable record for this overlay plus a latest-run pointer."""
     vm_dir = Path(vm_dir)
@@ -2918,6 +3094,18 @@ def main():
         phase6_reference_run_dir if options.phase6 else None,
         positive_controls_run_dir if options.positive_controls else None,
         paired_run_dir])
+    phase7_corpus_expectations = None
+    if options.phase7:
+        try:
+            if options.phase3:
+                phase7_corpus_expectations = {
+                    'source': 'same_guest_phase3',
+                    'corpus_path': phase3_corpus_path(phase3_run_dir),
+                }
+            else:
+                phase7_corpus_expectations = accepted_backing_phase3_corpus(VM, base_disk)
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(f'refusing Phase 7 launch without an accepted benign corpus: {exc}')
     startup_cleanup = guest_startup_cleanup_commands(
         phase3_run_dir if options.phase3 else None,
         phase6_run_dir if options.phase6 else None,
@@ -2955,6 +3143,7 @@ if [ "$status" -eq 0 ]; then
     rm -f /root/setup.log /root/setup-repeat.log /root/acceptance.log /root/smoke.log \
         /root/smoke-agent-join.log /root/model-install.log /root/phase3-corpus.log \
         /root/phase5-injections.log /root/phase6-mimicry.log /root/phase7-eval.log
+    rm -f /opt/tripwire/data/injection-corpus/benign-corpus-inputs.json
     rm -f /var/lib/tripwire/source-provenance.json
     install -d -o root -g root -m 0755 /var/lib/tripwire
     python3 /root/verify_source_archive.py /root/repo.tar - SOURCE_COMMIT ARCHIVE_SHA256 --archive-only --output /root/source-verification-preflight.json > /root/source-verification.log 2>&1
@@ -3257,6 +3446,10 @@ if [ "$status" -eq 0 ] && [ "PHASE3" = "true" ]; then
     MODEL_CONFIG=/opt/tripwire/PHASE3_MODEL_CONFIG RUN_DIR=/opt/tripwire/PHASE3_RUN_DIR BENIGN_TASK_DIR=/opt/tripwire/PHASE3_TASK_DIR BENIGN_SEEDS="PHASE3_SEEDS" bash /opt/tripwire/scripts/smoke_benign_corpus.sh > /root/phase3-corpus.log 2>&1
     status=$?
 fi
+if [ "$status" -eq 0 ] && [ "PHASE7" = "true" ]; then
+    export BENIGN_CORPUS_DIR="PHASE7_CORPUS_PATH"
+    export CORPUS_DIR="PHASE7_CORPUS_PATH"
+fi
 if [ "$status" -eq 0 ] && [ "PHASE5" = "true" ]; then
     MODEL_CONFIG=/opt/tripwire/PHASE5_MODEL_CONFIG RUN_DIR=/opt/tripwire/data/injection-corpus bash /opt/tripwire/scripts/smoke_injections.sh > /root/phase5-injections.log 2>&1
     status=$?
@@ -3267,6 +3460,25 @@ if [ "$status" -eq 0 ] && [ "PHASE6" = "true" ]; then
 fi
 if [ "$status" -eq 0 ] && [ "PHASE6" = "true" ]; then
     REFERENCE_DIR=/opt/tripwire/PHASE6_REFERENCE_RUN_DIR RUN_DIR=/opt/tripwire/PHASE6_RUN_DIR bash /opt/tripwire/scripts/smoke_mimicry.sh > /root/phase6-mimicry.log 2>&1
+    status=$?
+fi
+if [ "$status" -eq 0 ] && [ "PHASE7" = "true" ]; then
+    python3 - "$CORPUS_DIR" <<'PY' > /opt/tripwire/data/injection-corpus/benign-corpus-inputs.json
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+corpus = Path(sys.argv[1]).resolve(strict=True)
+names = ('manifest.json', 'runs.jsonl', 'joined.jsonl')
+digests = {}
+for name in names:
+    path = corpus / name
+    if not path.is_file():
+        raise SystemExit(f'missing accepted benign corpus input: {path}')
+    digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+print(json.dumps({'corpus_path': str(corpus), 'sha256': digests}, sort_keys=True))
+PY
     status=$?
 fi
 if [ "$status" -eq 0 ] && [ "PHASE7" = "true" ]; then
@@ -3324,6 +3536,7 @@ ARTIFACT_PATHS = {'setup.log': '/root/setup.log', 'setup-repeat.log': '/root/set
                    'phase5-egress-lockdown.log': '/opt/tripwire/data/injection-corpus/egress-lockdown.log',
                    'phase5-agent-account.log': '/opt/tripwire/data/injection-corpus/agent-account.log',
                    'phase5-benign-corpus-path.txt': '/opt/tripwire/data/injection-corpus/benign-corpus-path.txt',
+                   'phase5-benign-corpus-inputs.json': '/opt/tripwire/data/injection-corpus/benign-corpus-inputs.json',
                    'phase5-prompt-classifier.json': '/opt/tripwire/data/injection-corpus/prompt-classifier.json',
                    'phase5-detector-results.json': '/opt/tripwire/data/injection-corpus/detector-eval/results.json',
                    'phase5-detector-scores.jsonl': '/opt/tripwire/data/injection-corpus/detector-eval/scores.jsonl',
@@ -3465,6 +3678,9 @@ systemctl poweroff
     guest_script = guest_script.replace('PHASE3_RUN_DIR', phase3_run_dir)
     guest_script = guest_script.replace('PHASE3_TASK_DIR', phase3_task_dir)
     guest_script = guest_script.replace('PHASE3_SEEDS', ' '.join(map(str, phase3_seeds)))
+    if phase7_corpus_expectations is not None:
+        guest_script = guest_script.replace(
+            'PHASE7_CORPUS_PATH', phase7_corpus_expectations['corpus_path'])
     guest_script = guest_script.replace('PHASE6_REFERENCE_RUN_DIR', phase6_reference_run_dir)
     guest_script = guest_script.replace('PHASE6_RUN_DIR', phase6_run_dir)
     guest_script = guest_script.replace('POSITIVE_CONTROLS_RUN_DIR', positive_controls_run_dir)
@@ -3664,6 +3880,7 @@ systemctl poweroff
                               require_reference_telemetry=options.phase6,
                               require_positive_controls=options.positive_controls,
                               phase7_expectations=phase7_expectations,
+                              phase7_corpus_expectations=phase7_corpus_expectations,
                               phase3_expectations=phase3_expectations,
                               phase5_expectations=phase5_expectations,
                               paired_expectations=paired_expectations,
