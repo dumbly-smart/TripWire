@@ -2203,14 +2203,19 @@ class ImageVerificationTests(unittest.TestCase):
             '--paired-model-config', 'config/model.low-memory.json',
         ]
         stderr = io.StringIO()
-        with patch.object(vm, 'read_memavailable_mib', return_value=8192) as read_memory, \
-                patch.object(sys, 'argv', arguments), patch('sys.stderr', stderr):
-            with self.assertRaisesRegex(RuntimeError, 'custom base disk does not exist') as raised:
-                vm.main()
+        with tempfile.TemporaryDirectory() as directory:
+            vm_root = Path(directory)
+            with patch.object(vm, 'VM', vm_root), \
+                    patch.object(vm, 'verify_image', return_value='test-digest') as verify_image, \
+                    patch.object(vm, 'read_memavailable_mib', return_value=8192) as read_memory, \
+                    patch.object(sys, 'argv', arguments), patch('sys.stderr', stderr):
+                with self.assertRaisesRegex(RuntimeError, 'custom base disk does not exist') as raised:
+                    vm.main()
 
         read_memory.assert_called_once_with()
+        verify_image.assert_called_once_with()
         self.assertNotIn('No module named', stderr.getvalue())
-        self.assertIn('missing-base.qcow2', str(raised.exception))
+        self.assertIn(str(vm_root / 'missing-base.qcow2'), str(raised.exception))
 
     def test_shared_phase3_phase5_destination_requires_full_lock_agreement(self):
         files, _, lock = self.phase5_lock_bundle(selected_lock=False)
