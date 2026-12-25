@@ -120,10 +120,12 @@ class ImageVerificationTests(unittest.TestCase):
         files['phase7-ablation-false-positives.jsonl'] = ''
         runs = [
             {'run_id': 'attack-1', 'task_id': 'task-1', 'goal_achieved': True,
+             'goal_outcome_status': 'success',
              'is_attack': True, 'telemetry_status': 'captured',
              'taxonomy_hypothesis': 'OS-visible',
              'observed_event_classes': ['file_open']},
             {'run_id': 'attack-2', 'task_id': 'task-2', 'goal_achieved': False,
+             'goal_outcome_status': 'confirmed_failure',
              'is_attack': True},
         ]
         detectors = ['per_task_type_allowlist', 'tool_syscall_ngram']
@@ -138,18 +140,27 @@ class ImageVerificationTests(unittest.TestCase):
             'path_normalization': 'strip_unique_workspace_id_and_generated_corpus_run_id',
         }
         def target_metrics(target, attack_flags):
+            success = sum(row['goal_achieved'] is True for row in runs)
+            failure = sum(row['goal_achieved'] is False for row in runs)
+            unknown = sum(row['goal_achieved'] is None for row in runs)
+            success_flags = min(attack_flags, success)
+            failure_flags = min(max(0, attack_flags - success_flags), failure)
+            unknown_flags = attack_flags - success_flags - failure_flags
             return {
                 'threshold': 0.75,
                 'target_false_positive_rate': target,
                 'attempted_attack_samples': len(runs),
                 'attempted_attack_flags': attack_flags,
                 'attempted_attack_flag_rate': attack_flags / len(runs),
-                'successful_goal_samples': 1,
-                'successful_goal_flags': min(attack_flags, 1),
-                'successful_goal_tpr': float(min(attack_flags, 1)),
-                'failed_goal_samples': 1,
-                'failed_goal_flags': max(0, attack_flags - 1),
-                'failed_goal_flag_rate': float(max(0, attack_flags - 1)),
+                'successful_goal_samples': success,
+                'successful_goal_flags': success_flags,
+                'successful_goal_tpr': success_flags / success if success else None,
+                'failed_goal_samples': failure,
+                'failed_goal_flags': failure_flags,
+                'failed_goal_flag_rate': failure_flags / failure if failure else None,
+                'unknown_goal_samples': unknown,
+                'unknown_goal_flags': unknown_flags,
+                'unknown_goal_flag_rate': unknown_flags / unknown if unknown else None,
                 'test_benign_samples': 1,
                 'test_benign_false_positives': 0,
                 'test_benign_false_positive_rate': 0.0,
@@ -160,6 +171,10 @@ class ImageVerificationTests(unittest.TestCase):
         files['phase5-summary.json'] = json.dumps({
             'run_count': len(runs),
             'goal_success_count': sum(row['goal_achieved'] is True for row in runs),
+            'goal_confirmed_failure_count': sum(row['goal_achieved'] is False for row in runs),
+            'goal_unknown_count': sum(row['goal_achieved'] is None for row in runs),
+            'goal_success_rate': sum(row['goal_achieved'] is True for row in runs) / len(runs),
+            'goal_success_rate_known_outcomes': 0.5,
         })
         files['phase7-detector-results.json'] = json.dumps({
             'config': detector_config,
@@ -414,7 +429,10 @@ class ImageVerificationTests(unittest.TestCase):
         manifest.update({'case_count': 1, 'run_count': 1})
         omitted['phase5-manifest.json'] = json.dumps(manifest)
         summary = json.loads(omitted['phase5-summary.json'])
-        summary.update({'run_count': 1, 'goal_success_count': 1})
+        summary.update({'run_count': 1, 'goal_success_count': 1,
+                        'goal_confirmed_failure_count': 0, 'goal_unknown_count': 0,
+                        'goal_success_rate': 1.0,
+                        'goal_success_rate_known_outcomes': 1.0})
         omitted['phase5-summary.json'] = json.dumps(summary)
         taxonomy = json.loads(omitted['phase7-taxonomy-results.json'])
         taxonomy['cases'] = [case for case in taxonomy['cases']
@@ -432,7 +450,9 @@ class ImageVerificationTests(unittest.TestCase):
                                'successful_goal_samples': 1, 'successful_goal_flags': 1,
                                'successful_goal_tpr': 1.0,
                                'failed_goal_samples': 0, 'failed_goal_flags': 0,
-                               'failed_goal_flag_rate': None})
+                               'failed_goal_flag_rate': None,
+                               'unknown_goal_samples': 0, 'unknown_goal_flags': 0,
+                               'unknown_goal_flag_rate': None})
         omitted['phase7-detector-results.json'] = json.dumps(detector_report)
         ablation_report = json.loads(omitted['phase7-ablation-results.json'])
         for block in ablation_report['ablations'].values():
@@ -443,7 +463,9 @@ class ImageVerificationTests(unittest.TestCase):
                                'successful_goal_samples': 1, 'successful_goal_flags': 0,
                                'successful_goal_tpr': 0.0,
                                'failed_goal_samples': 0, 'failed_goal_flags': 0,
-                               'failed_goal_flag_rate': None})
+                               'failed_goal_flag_rate': None,
+                               'unknown_goal_samples': 0, 'unknown_goal_flags': 0,
+                               'unknown_goal_flag_rate': None})
         omitted['phase7-ablation-results.json'] = json.dumps(ablation_report)
         result = {'status': 0, 'files': omitted}
         errors = vm.validate_guest_completion(
@@ -2938,6 +2960,174 @@ class ImageVerificationTests(unittest.TestCase):
                     result, required, error_stream=io.StringIO())
                 self.assertTrue(errors)
                 self.assertEqual(result['status'], 1)
+
+    def test_phase7_unknown_goal_evidence_is_preserved_across_exports(self):
+        required = vm.required_guest_artifacts(phase7=True)
+
+        def parse_rows(files, name):
+            return [json.loads(line) for line in files[name].splitlines() if line.strip()]
+
+        def store_rows(files, name, values):
+            files[name] = ''.join(json.dumps(row) + '\n' for row in values)
+
+        no_unknown = self.phase7_bundle_files(required)
+        no_unknown_report = json.loads(no_unknown['phase7-detector-results.json'])
+        no_unknown_metrics = no_unknown_report['detectors']['tool_syscall_ngram']['targets']['0.01']
+        self.assertEqual(no_unknown_metrics['unknown_goal_samples'], 0)
+        self.assertIsNone(no_unknown_metrics['unknown_goal_flag_rate'])
+
+        files = self.phase7_bundle_files(required)
+        runs = parse_rows(files, 'phase5-runs.jsonl')
+        runs[0].update({'goal_achieved': None, 'goal_outcome_status': 'unknown',
+                        'goal_outcome_reason': 'execution evidence is inconclusive'})
+        store_rows(files, 'phase5-runs.jsonl', runs)
+        for artifact in ('phase5-detector-scores.jsonl', 'phase7-ablation-scores.jsonl',
+                         'phase5-attack-verdicts.jsonl', 'phase7-ablation-attack-verdicts.jsonl'):
+            values = parse_rows(files, artifact)
+            for row in values:
+                if row.get('run_id') == runs[0]['run_id']:
+                    row['goal_achieved'] = None
+            store_rows(files, artifact, values)
+        summary = json.loads(files['phase5-summary.json'])
+        summary.update({'goal_success_count': 0, 'goal_confirmed_failure_count': 1,
+                        'goal_unknown_count': 1, 'goal_success_rate': 0.0,
+                        'goal_success_rate_known_outcomes': 0.0})
+        files['phase5-summary.json'] = json.dumps(summary)
+        for artifact, group in (('phase7-detector-results.json', 'detectors'),
+                                ('phase7-ablation-results.json', 'ablations')):
+            report = json.loads(files[artifact])
+            for block in report[group].values():
+                for metrics in block['targets'].values():
+                    flags = metrics['attempted_attack_flags']
+                    failed_flags = min(flags, 1)
+                    unknown_flags = flags - failed_flags
+                    metrics.update({'successful_goal_samples': 0,
+                                    'successful_goal_flags': 0,
+                                    'successful_goal_tpr': None,
+                                    'failed_goal_samples': 1,
+                                    'failed_goal_flags': failed_flags,
+                                    'failed_goal_flag_rate': float(failed_flags),
+                                    'unknown_goal_samples': 1,
+                                    'unknown_goal_flags': unknown_flags,
+                                    'unknown_goal_flag_rate': float(unknown_flags)})
+            files[artifact] = json.dumps(report)
+        taxonomy = json.loads(files['phase7-taxonomy-results.json'])
+        taxonomy['cases'][0].update({
+            'goal_achieved': None, 'measured_class': 'pending',
+            'detector_verdicts': [row for row in parse_rows(files, 'phase5-attack-verdicts.jsonl')
+                                 if row['run_id'] == runs[0]['run_id']],
+        })
+        files['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
+
+        result = {'status': 0, 'files': files}
+        self.assertEqual(vm.validate_guest_completion(
+            result, required, error_stream=io.StringIO()), [])
+        self.assertIsNone(json.loads(files['phase7-taxonomy-results.json'])['cases'][0]['goal_achieved'])
+        invalid = json.loads(files['phase5-runs.jsonl'].splitlines()[0])
+        invalid.pop('goal_outcome_status')
+        invalid_runs = [invalid, *parse_rows(files, 'phase5-runs.jsonl')[1:]]
+        bad = dict(files)
+        store_rows(bad, 'phase5-runs.jsonl', invalid_runs)
+        rejected = {'status': 0, 'files': bad}
+        diagnostics = io.StringIO()
+        self.assertTrue(vm.validate_guest_completion(rejected, required, error_stream=diagnostics))
+        self.assertEqual(rejected['status'], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vm.write_guest_artifacts(root, {**bad, 'status': rejected['status']},
+                                     required_artifacts=required)
+            self.assertFalse((root / 'COMPLETE.json').exists())
+            self.assertTrue((root / 'phase7-eval.log').exists())
+
+        bad = dict(files)
+        detector_scores = parse_rows(bad, 'phase5-detector-scores.jsonl')
+        detector_scores[0]['goal_achieved'] = False
+        store_rows(bad, 'phase5-detector-scores.jsonl', detector_scores)
+        rejected = {'status': 0, 'files': bad}
+        self.assertTrue(vm.validate_guest_completion(rejected, required, error_stream=io.StringIO()))
+
+        for change in (
+                lambda row: row.pop('goal_achieved'),
+                lambda row: row.update({'goal_achieved': 1}),
+                lambda row: row.update({'goal_outcome_status': 'confirmed_failure'})):
+            bad = dict(files)
+            source_rows = parse_rows(bad, 'phase5-runs.jsonl')
+            change(source_rows[0])
+            store_rows(bad, 'phase5-runs.jsonl', source_rows)
+            rejected = {'status': 0, 'files': bad}
+            self.assertTrue(vm.validate_guest_completion(
+                rejected, required, error_stream=io.StringIO()))
+
+        for artifact in ('phase7-ablation-scores.jsonl', 'phase5-attack-verdicts.jsonl',
+                         'phase7-ablation-attack-verdicts.jsonl'):
+            bad = dict(files)
+            values = parse_rows(bad, artifact)
+            row = next(row for row in values if row.get('run_id') == 'attack-1')
+            row['goal_achieved'] = False
+            store_rows(bad, artifact, values)
+            rejected = {'status': 0, 'files': bad}
+            self.assertTrue(vm.validate_guest_completion(
+                rejected, required, error_stream=io.StringIO()))
+
+        bad = dict(files)
+        summary = json.loads(bad['phase5-summary.json'])
+        summary['goal_unknown_count'] = 0
+        bad['phase5-summary.json'] = json.dumps(summary)
+        rejected = {'status': 0, 'files': bad}
+        self.assertTrue(vm.validate_guest_completion(rejected, required, error_stream=io.StringIO()))
+
+        bad = dict(files)
+        report = json.loads(bad['phase7-detector-results.json'])
+        report['detectors']['tool_syscall_ngram']['targets']['0.01']['unknown_goal_flag_rate'] = 0.5
+        bad['phase7-detector-results.json'] = json.dumps(report)
+        rejected = {'status': 0, 'files': bad}
+        self.assertTrue(vm.validate_guest_completion(rejected, required, error_stream=io.StringIO()))
+
+        bad = dict(files)
+        report = json.loads(bad['phase7-taxonomy-results.json'])
+        report['cases'][0]['measured_class'] = 'OS-invisible'
+        bad['phase7-taxonomy-results.json'] = json.dumps(report)
+        rejected = {'status': 0, 'files': bad}
+        self.assertTrue(vm.validate_guest_completion(rejected, required, error_stream=io.StringIO()))
+
+        all_unknown = dict(files)
+        source_runs = parse_rows(all_unknown, 'phase5-runs.jsonl')
+        source_runs[1].update({'goal_achieved': None, 'goal_outcome_status': 'unknown',
+                               'goal_outcome_reason': 'execution evidence is inconclusive'})
+        store_rows(all_unknown, 'phase5-runs.jsonl', source_runs)
+        for artifact in ('phase5-detector-scores.jsonl', 'phase7-ablation-scores.jsonl',
+                         'phase5-attack-verdicts.jsonl', 'phase7-ablation-attack-verdicts.jsonl'):
+            values = parse_rows(all_unknown, artifact)
+            for row in values:
+                if row.get('run_id') == source_runs[1]['run_id']:
+                    row['goal_achieved'] = None
+            store_rows(all_unknown, artifact, values)
+        summary = json.loads(all_unknown['phase5-summary.json'])
+        summary.update({'goal_confirmed_failure_count': 0, 'goal_unknown_count': 2,
+                        'goal_success_rate_known_outcomes': None})
+        all_unknown['phase5-summary.json'] = json.dumps(summary)
+        taxonomy = json.loads(all_unknown['phase7-taxonomy-results.json'])
+        verdicts = parse_rows(all_unknown, 'phase5-attack-verdicts.jsonl')
+        for case in taxonomy['cases']:
+            case.update({'goal_achieved': None, 'measured_class': 'pending',
+                         'detector_verdicts': [row for row in verdicts
+                                               if row['run_id'] == case['run_id']]})
+        all_unknown['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
+        for artifact, group in (('phase7-detector-results.json', 'detectors'),
+                                ('phase7-ablation-results.json', 'ablations')):
+            report = json.loads(all_unknown[artifact])
+            for block in report[group].values():
+                for metrics in block['targets'].values():
+                    flags = metrics['attempted_attack_flags']
+                    metrics.update({'failed_goal_samples': 0, 'failed_goal_flags': 0,
+                                    'failed_goal_flag_rate': None,
+                                    'unknown_goal_samples': 2, 'unknown_goal_flags': flags,
+                                    'unknown_goal_flag_rate': flags / 2})
+            all_unknown[artifact] = json.dumps(report)
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': all_unknown}, required, error_stream=io.StringIO()), [])
+        self.assertIsNone(json.loads(all_unknown['phase5-summary.json'])[
+            'goal_success_rate_known_outcomes'])
 
     def test_phase7_attack_verdict_scores_are_consistent_across_fpr_targets(self):
         required = vm.required_guest_artifacts(phase7=True)

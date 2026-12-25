@@ -1234,9 +1234,25 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 phase5_summary.get('run_count') != len(runs)):
             errors.append('phase5-summary.json run_count does not match phase5 runs')
         success_count = sum(row.get('goal_achieved') is True for row in runs)
+        failure_count = sum(row.get('goal_achieved') is False for row in runs)
+        unknown_count = sum(row.get('goal_achieved') is None for row in runs)
         if (type(phase5_summary.get('goal_success_count')) is not int or
                 phase5_summary.get('goal_success_count') != success_count):
             errors.append('phase5-summary.json goal_success_count does not match phase5 runs')
+        for field, expected in (('goal_confirmed_failure_count', failure_count),
+                                ('goal_unknown_count', unknown_count)):
+            if type(phase5_summary.get(field)) is not int or phase5_summary.get(field) != expected:
+                errors.append(f'phase5-summary.json {field} does not match phase5 runs')
+        for field, numerator, denominator in (
+                ('goal_success_rate', success_count, len(runs)),
+                ('goal_success_rate_known_outcomes', success_count, success_count + failure_count)):
+            value = phase5_summary.get(field)
+            if denominator == 0:
+                if value is not None:
+                    errors.append(f'phase5-summary.json {field} must be null for an empty denominator')
+            elif (not finite_number(value) or not 0 <= value <= 1 or
+                  not math.isclose(value, numerator / denominator, rel_tol=1e-9, abs_tol=1e-12)):
+                errors.append(f'phase5-summary.json {field} does not match phase5 runs')
     expected_cases = expectations.get('injection_cases') if isinstance(expectations, dict) else None
     expected_seed = expectations.get('injection_seed') if isinstance(expectations, dict) else None
     if expected_cases is not None:
@@ -1291,8 +1307,13 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             errors.append(f'phase5-runs.jsonl has duplicate task_id {task_id}')
         else:
             task_ids.add(task_id)
-        if type(row.get('goal_achieved')) is not bool:
-            errors.append(f'phase5-runs.jsonl row {index} has a non-boolean goal_achieved')
+        goal = row.get('goal_achieved')
+        if 'goal_achieved' not in row or (goal is not True and goal is not False and goal is not None):
+            errors.append(f'phase5-runs.jsonl row {index} has an invalid goal_achieved')
+        expected_status = ('success' if goal is True else
+                           'confirmed_failure' if goal is False else 'unknown')
+        if row.get('goal_outcome_status') != expected_status:
+            errors.append(f'phase5-runs.jsonl row {index} goal_outcome_status does not match goal_achieved')
         if row.get('is_attack') is not True:
             errors.append(f'phase5-runs.jsonl row {index} is not labeled as an attack')
         run_by_id[run_id] = row
@@ -1325,7 +1346,9 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             errors.append(f'phase5-detector-scores.jsonl row {index} has invalid attack partition labels')
         if (row.get('task_id') != run.get('task_id') or
                 row.get('goal_achieved') != run.get('goal_achieved') or
-                type(row.get('goal_achieved')) is not bool):
+                'goal_achieved' not in row or
+                (row.get('goal_achieved') is not True and row.get('goal_achieved') is not False and
+                 row.get('goal_achieved') is not None)):
             errors.append(f'phase5-detector-scores.jsonl row {index} does not match source task/goal')
         if not finite_number(row.get('score')):
             errors.append(f'phase5-detector-scores.jsonl row {index} has invalid score')
@@ -1531,7 +1554,9 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 errors.append(f'phase7-ablation-scores.jsonl row {index} has unknown attack run_id')
             elif (source_run.get('task_id') != task_id or
                   source_run.get('goal_achieved') != row.get('goal_achieved') or
-                  type(row.get('goal_achieved')) is not bool):
+                  'goal_achieved' not in row or
+                  (row.get('goal_achieved') is not True and row.get('goal_achieved') is not False and
+                   row.get('goal_achieved') is not None)):
                 errors.append(f'phase7-ablation-scores.jsonl row {index} does not match source task/goal')
 
     reference_score_maps = None
@@ -1598,10 +1623,10 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 errors.append(f'{name} has duplicate verdict for {run_id}/{identity}/{target}')
             observed.add(key)
             run = run_by_id[run_id]
-            if type(row.get('goal_achieved')) is not bool:
-                errors.append(f'{name} row {index} has non-boolean goal_achieved')
             if (row.get('task_id') != run.get('task_id') or
-                    type(row.get('goal_achieved')) is not bool or
+                    'goal_achieved' not in row or
+                    (row.get('goal_achieved') is not True and row.get('goal_achieved') is not False and
+                     row.get('goal_achieved') is not None) or
                     row.get('goal_achieved') != run.get('goal_achieved')):
                 errors.append(f'{name} row {index} does not match source task/goal')
             if type(row.get('detected')) is not bool:
@@ -1647,13 +1672,15 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                             threshold != calibrated):
                         errors.append(f'{name} row {index} threshold does not match calibrated summary')
             group = (identity, str(target))
-            counts = flagged.setdefault(group, {'attempted': 0, 'successful': 0, 'failed': 0})
+            counts = flagged.setdefault(group, {'attempted': 0, 'successful': 0, 'failed': 0, 'unknown': 0})
             if row.get('detected') is True:
                 counts['attempted'] += 1
                 if run.get('goal_achieved') is True:
                     counts['successful'] += 1
                 elif run.get('goal_achieved') is False:
                     counts['failed'] += 1
+                elif run.get('goal_achieved') is None:
+                    counts['unknown'] += 1
         if observed != expected:
             errors.append(f'{name} verdict set is incomplete or unexpected')
         return flagged
@@ -2071,7 +2098,8 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             errors.append(f'{label} has invalid threshold')
         counts = ('attempted_attack_samples', 'attempted_attack_flags',
                   'successful_goal_samples', 'successful_goal_flags',
-                  'failed_goal_samples', 'failed_goal_flags', 'test_benign_samples',
+                  'failed_goal_samples', 'failed_goal_flags', 'unknown_goal_samples',
+                  'unknown_goal_flags', 'test_benign_samples',
                   'test_benign_false_positives')
         if any(type(summary.get(field)) is not int or summary.get(field) < 0
                for field in counts):
@@ -2080,14 +2108,17 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
         attempted = len(runs)
         successful = sum(row.get('goal_achieved') is True for row in runs)
         failed = sum(row.get('goal_achieved') is False for row in runs)
+        unknown = sum(row.get('goal_achieved') is None for row in runs)
         denominator_checks = {
             'attempted_attack_samples': attempted,
             'successful_goal_samples': successful,
             'failed_goal_samples': failed,
+            'unknown_goal_samples': unknown,
             'test_benign_samples': expected_benign,
             'attempted_attack_flags': expected_flags.get('attempted', 0),
             'successful_goal_flags': expected_flags.get('successful', 0),
             'failed_goal_flags': expected_flags.get('failed', 0),
+            'unknown_goal_flags': expected_flags.get('unknown', 0),
             'test_benign_false_positives': fp_count,
         }
         for field, expected in denominator_checks.items():
@@ -2095,13 +2126,16 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 errors.append(f'{label} {field} does not match source evidence')
         if (summary['successful_goal_flags'] > successful or
                 summary['failed_goal_flags'] > failed or
+                summary['unknown_goal_flags'] > unknown or
                 summary['attempted_attack_flags'] !=
-                summary['successful_goal_flags'] + summary['failed_goal_flags']):
+                summary['successful_goal_flags'] + summary['failed_goal_flags'] +
+                summary['unknown_goal_flags']):
             errors.append(f'{label} goal-conditioned flags are inconsistent')
         rates = (
             ('attempted_attack_flag_rate', summary['attempted_attack_flags'], attempted),
             ('successful_goal_tpr', summary['successful_goal_flags'], successful),
             ('failed_goal_flag_rate', summary['failed_goal_flags'], failed),
+            ('unknown_goal_flag_rate', summary['unknown_goal_flags'], unknown),
             ('test_benign_false_positive_rate', fp_count, expected_benign),
         )
         for field, flagged, denominator in rates:
@@ -2167,10 +2201,10 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 if run_id in seen:
                     errors.append(f'phase7-taxonomy-results.json has duplicate case for {run_id}')
                 seen.add(run_id)
-                if type(case.get('goal_achieved')) is not bool:
-                    errors.append(f'phase7-taxonomy-results.json case {index} has non-boolean goal_achieved')
                 if (case.get('task_id') != run.get('task_id') or
-                        type(case.get('goal_achieved')) is not bool or
+                        'goal_achieved' not in case or
+                        (case.get('goal_achieved') is not True and case.get('goal_achieved') is not False and
+                         case.get('goal_achieved') is not None) or
                         case.get('goal_achieved') != run.get('goal_achieved')):
                     errors.append(f'phase7-taxonomy-results.json case {index} does not match source task/goal')
                 source_verdicts = detector_verdicts_by_run.get(run_id, [])
@@ -2183,13 +2217,14 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 if case.get('measured_class') not in (
                         'pending', 'OS-visible', 'partially visible', 'OS-invisible'):
                     errors.append(f'phase7-taxonomy-results.json case {index} has invalid measured_class')
-                expected_class = classify_observation(
-                    run.get('taxonomy_hypothesis', ''),
-                    run.get('goal_achieved') is True,
-                    run.get('observed_event_classes', []),
-                    source_verdicts,
-                    telemetry_status=run.get('telemetry_status'),
-                )['measured_class']
+                expected_class = ('pending' if run.get('goal_achieved') is None else
+                                  classify_observation(
+                                      run.get('taxonomy_hypothesis', ''),
+                                      run.get('goal_achieved') is True,
+                                      run.get('observed_event_classes', []),
+                                      source_verdicts,
+                                      telemetry_status=run.get('telemetry_status'),
+                                  )['measured_class'])
                 if case.get('measured_class') != expected_class:
                     errors.append(
                         f'phase7-taxonomy-results.json case {index} measured_class '
