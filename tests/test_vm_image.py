@@ -37,6 +37,28 @@ def open_pax_archive(path, commit=ARCHIVE_COMMIT):
 
 class ImageVerificationTests(unittest.TestCase):
     @staticmethod
+    def write_phase7_config_archive(path, detector_config, ablation_config, *,
+                                    omit=(), symlink=(), raw_overrides=None):
+        raw_overrides = raw_overrides or {}
+        with tarfile.open(path, 'w') as archive:
+            for name, value in (('config/detectors.json', detector_config),
+                                ('config/ablations.json', ablation_config)):
+                if name in omit:
+                    continue
+                if name in symlink:
+                    info = tarfile.TarInfo(name)
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = 'config/ablations.json'
+                    archive.addfile(info)
+                    continue
+                data = raw_overrides.get(name)
+                if data is None:
+                    data = json.dumps(value).encode('utf-8')
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+
+    @staticmethod
     def phase7_bundle_files(required):
         files = {name: '{}\n' for name in required}
         files['phase7-eval.log'] = 'phase 7 evaluation completed\n'
@@ -54,8 +76,12 @@ class ImageVerificationTests(unittest.TestCase):
         ablations = ['files', 'sequence']
         targets = [0.01, 0.05]
         detector_config = {
+            'allowlist_fields': ['paths', 'binaries', 'hosts', 'syscalls'],
+            'sequence_ngram_order': 3,
             'target_false_positive_rates': targets, 'task_split_seed': 6,
             'calibration_fraction': 0.2, 'test_fraction': 0.2,
+            'score_comparison': 'strictly_greater_than_threshold',
+            'path_normalization': 'strip_unique_workspace_id_and_generated_corpus_run_id',
         }
         def target_metrics(target, attack_flags):
             return {
@@ -96,7 +122,10 @@ class ImageVerificationTests(unittest.TestCase):
         })
         files['phase7-ablation-results.json'] = json.dumps({
             'config': {'detectors': detector_config,
-                       'ablations': {'feature_sets': ablations}},
+                       'ablations': {
+                           'feature_sets': ablations,
+                           'combined_score': 'arithmetic_mean_of_allowlist_and_sequence_novelty',
+                       }},
             'split_task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                                'test': ['benign-3']},
             'split_task_counts': {'train': 1, 'calibration': 1, 'test': 1},
@@ -187,6 +216,90 @@ class ImageVerificationTests(unittest.TestCase):
                       for run in runs],
         })
         return files
+
+    def test_phase7_config_reports_bind_to_archived_source_expectations(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        files = self.phase7_bundle_files(required)
+        expected_detector = json.loads(files['phase7-detector-results.json'])['config']
+        expected_ablations = json.loads(files['phase7-ablation-results.json'])['config']['ablations']
+        expectations = {
+            'detector_config': json.loads(json.dumps(expected_detector)),
+            'ablation_config': json.loads(json.dumps(expected_ablations)),
+        }
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': files}, required,
+            phase7_expectations=expectations, error_stream=io.StringIO()), [])
+
+        mutations = [
+            ('coordinated seed change', lambda detector, ablations: detector.__setitem__('task_split_seed', 7)),
+            ('coordinated fraction change', lambda detector, ablations: detector.__setitem__('test_fraction', 0.3)),
+            ('coordinated target change', lambda detector, ablations: detector.__setitem__(
+                'target_false_positive_rates', [0.01, 0.06])),
+            ('coordinated ngram order change', lambda detector, ablations: detector.__setitem__(
+                'sequence_ngram_order', 4)),
+            ('coordinated allowlist field change', lambda detector, ablations: detector.__setitem__(
+                'allowlist_fields', ['paths'])),
+            ('coordinated feature set change', lambda detector, ablations: ablations.__setitem__(
+                'feature_sets', ['files'])),
+            ('coordinated combined rule change', lambda detector, ablations: ablations.__setitem__(
+                'combined_score', 'weighted_mean')),
+            ('bool versus int', lambda detector, ablations: detector.__setitem__('task_split_seed', True)),
+            ('int versus float', lambda detector, ablations: detector.__setitem__('sequence_ngram_order', 3.0)),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(case=label):
+                changed = self.phase7_bundle_files(required)
+                detector_report = json.loads(changed['phase7-detector-results.json'])
+                ablation_report = json.loads(changed['phase7-ablation-results.json'])
+                mutate(detector_report['config'], ablation_report['config']['ablations'])
+                ablation_report['config']['detectors'] = detector_report['config']
+                changed['phase7-detector-results.json'] = json.dumps(detector_report)
+                changed['phase7-ablation-results.json'] = json.dumps(ablation_report)
+                errors = vm.validate_guest_completion(
+                    {'status': 0, 'files': changed}, required,
+                    phase7_expectations=expectations, error_stream=io.StringIO())
+                self.assertTrue(any('archived source config' in error for error in errors), errors)
+
+    def test_phase7_config_expectations_read_only_from_git_archive(self):
+        required = vm.required_guest_artifacts(phase7=True)
+        files = self.phase7_bundle_files(required)
+        detector_config = json.loads(files['phase7-detector-results.json'])['config']
+        ablation_config = json.loads(files['phase7-ablation-results.json'])['config']['ablations']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive_path = root / 'repo.tar'
+            self.write_phase7_config_archive(archive_path, detector_config, ablation_config)
+            decoy = root / 'config' / 'detectors.json'
+            decoy.parent.mkdir()
+            decoy.write_text(json.dumps({'task_split_seed': 999}), encoding='utf-8')
+            expectations = vm.read_phase7_expectations_from_archive(archive_path)
+            self.assertEqual(expectations, {
+                'detector_config': detector_config,
+                'ablation_config': ablation_config,
+            })
+
+            invalid_archives = [
+                ('missing detector config', {'omit': ('config/detectors.json',)}, 'cannot read Phase 7 configs'),
+                ('symlinked detector config', {'symlink': ('config/detectors.json',)},
+                 'not a regular file'),
+                ('malformed detector JSON', {'raw_overrides': {'config/detectors.json': b'{'},},
+                 'cannot read Phase 7 configs'),
+                ('detector root is a list', {'detector_config': []}, 'must contain a JSON object'),
+                ('ablation root is a list', {'ablation_config': []}, 'must contain a JSON object'),
+                ('invalid FPR target types', {'detector_config': {**detector_config,
+                    'target_false_positive_rates': [True]}}, 'invalid target_false_positive_rates'),
+            ]
+            for label, options, message in invalid_archives:
+                with self.subTest(case=label):
+                    bad_archive = root / 'bad-repo.tar'
+                    detector_value = options.get('detector_config', detector_config)
+                    ablation_value = options.get('ablation_config', ablation_config)
+                    self.write_phase7_config_archive(
+                        bad_archive, detector_value, ablation_value,
+                        omit=options.get('omit', ()), symlink=options.get('symlink', ()),
+                        raw_overrides=options.get('raw_overrides'))
+                    with self.assertRaisesRegex(ValueError, message):
+                        vm.read_phase7_expectations_from_archive(bad_archive)
 
     def test_archive_accepts_one_git_directory_slash_and_rejects_noncanonical_names(self):
         import io

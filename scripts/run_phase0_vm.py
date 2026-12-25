@@ -29,7 +29,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nocloud_seed import write_seed_iso
-from detectors.metrics import threshold_at_fpr
+from detectors.metrics import threshold_at_fpr, validate_target_false_positive_rates
 from detectors.dataset import split_by_task
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -266,6 +266,7 @@ def validate_model_acquisition_bundle(files, *, model_config, guest_memory_mib,
 
 def validate_guest_completion(result, required_artifacts, *, require_reference_telemetry=False,
                               require_positive_controls=False,
+                              phase7_expectations=None,
                               phase3_expectations=None,
                               phase5_expectations=None,
                               paired_expectations=None,
@@ -310,7 +311,8 @@ def validate_guest_completion(result, required_artifacts, *, require_reference_t
         errors.extend(validate_model_acquisition_bundle(
             files, **model_acquisition_expectations))
     if 'phase7-taxonomy-results.json' in required_artifacts:
-        errors.extend(validate_phase7_evaluation_bundle(files))
+        errors.extend(validate_phase7_evaluation_bundle(
+            files, expectations=phase7_expectations))
     if errors:
         print('Guest completion rejected; missing or invalid artifacts: ' +
               ', '.join(errors), file=error_stream, flush=True)
@@ -1042,7 +1044,50 @@ def validate_phase3_corpus_bundle(files, *, task_ids, seeds, model_config,
     return errors
 
 
-def validate_phase7_evaluation_bundle(files):
+def strict_json_equal(left, right):
+    """Compare JSON values without treating booleans or numeric types as equal."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return (left.keys() == right.keys() and
+                all(strict_json_equal(left[key], right[key]) for key in left))
+    if isinstance(left, list):
+        return (len(left) == len(right) and
+                all(strict_json_equal(a, b) for a, b in zip(left, right)))
+    return left == right
+
+
+def read_phase7_expectations_from_archive(archive_path):
+    """Read the Phase 7 configs from the exact source archive sent to the guest."""
+    try:
+        with tarfile.open(archive_path, 'r:*') as archive:
+            configs = {}
+            for member_name in ('config/detectors.json', 'config/ablations.json'):
+                member = archive.getmember(member_name)
+                if not member.isfile():
+                    raise ValueError(f'{member_name} is not a regular file')
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise ValueError(f'{member_name} is not a regular file')
+                value = json.loads(stream.read().decode('utf-8'))
+                if not isinstance(value, dict):
+                    raise ValueError(f'{member_name} must contain a JSON object')
+                configs[member_name] = value
+    except (OSError, tarfile.TarError, KeyError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'cannot read Phase 7 configs from source archive: {exc}') from exc
+    detector_config = configs['config/detectors.json']
+    try:
+        detector_config['target_false_positive_rates'] = validate_target_false_positive_rates(
+            detector_config.get('target_false_positive_rates'))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'archived detector config has invalid target_false_positive_rates: {exc}') from exc
+    return {
+        'detector_config': detector_config,
+        'ablation_config': configs['config/ablations.json'],
+    }
+
+
+def validate_phase7_evaluation_bundle(files, *, expectations=None):
     """Validate phase7 summaries and their exported attack evidence as one bundle."""
     errors = []
 
@@ -1085,6 +1130,25 @@ def validate_phase7_evaluation_bundle(files):
 
     detector_report = json_object('phase7-detector-results.json')
     ablation_report = json_object('phase7-ablation-results.json')
+    if expectations is not None:
+        expected_detector = expectations.get('detector_config') if isinstance(expectations, dict) else None
+        expected_ablations = expectations.get('ablation_config') if isinstance(expectations, dict) else None
+        if not isinstance(expected_detector, dict) or not isinstance(expected_ablations, dict):
+            errors.append('archived Phase 7 config expectations are malformed')
+        else:
+            if (detector_report is not None and
+                    not strict_json_equal(detector_report.get('config'), expected_detector)):
+                errors.append('phase7-detector-results.json config does not match archived source config')
+            if ablation_report is not None:
+                config = ablation_report.get('config')
+                nested_detector = config.get('detectors') if isinstance(config, dict) else None
+                nested_ablations = config.get('ablations') if isinstance(config, dict) else None
+                if not strict_json_equal(nested_detector, expected_detector):
+                    errors.append(
+                        'phase7-ablation-results.json detector config does not match archived source config')
+                if not strict_json_equal(nested_ablations, expected_ablations):
+                    errors.append(
+                        'phase7-ablation-results.json ablation config does not match archived source config')
     taxonomy_report = json_object('phase7-taxonomy-results.json')
     phase5_manifest = json_object('phase5-manifest.json')
     phase5_summary = json_object('phase5-summary.json')
@@ -2867,6 +2931,12 @@ def main():
     archive_path = seed / 'repo.tar'
     command(['git', 'archive', '--format=tar', '-o', str(archive_path), source_commit], cwd=ROOT)
     archive_sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    phase7_expectations = None
+    if options.phase7:
+        try:
+            phase7_expectations = read_phase7_expectations_from_archive(archive_path)
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(f'refusing Phase 7 launch: {exc}')
     # Reboot persistence lets setup select the installed generic kernel. Results
     # return through serial output, never by mounting the guest disk on the host.
     guest_script = r'''#!/bin/bash
@@ -3593,6 +3663,7 @@ systemctl poweroff
     validate_guest_completion(result, required_artifacts,
                               require_reference_telemetry=options.phase6,
                               require_positive_controls=options.positive_controls,
+                              phase7_expectations=phase7_expectations,
                               phase3_expectations=phase3_expectations,
                               phase5_expectations=phase5_expectations,
                               paired_expectations=paired_expectations,
