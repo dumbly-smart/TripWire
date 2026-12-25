@@ -41,19 +41,24 @@ class ImageVerificationTests(unittest.TestCase):
         from eval.validate_benign_archive import validate_bundle
         archived = {
             'manifest.json': json.dumps({
-                'run_count': 1, 'success_count': 1, 'model': 'fixture-model',
-                'model_runtime': 'test', 'generation': {'temperature': 0},
+                'run_count': 4, 'success_count': 0, 'model': 'fixture-model',
+                'model_runtime': 'test', 'model_lock': 'fixture-lock',
+                'generation': {'temperature': 0},
             }),
-            'runs.jsonl': json.dumps({
-                'run_id': 'task-a-seed-11', 'task_id': 'task-a', 'seed': 11,
-                'success': True, 'model': 'fixture-model',
-            }) + '\n',
+            'runs.jsonl': ''.join(json.dumps({
+                'run_id': run_id, 'task_id': task_id, 'task_type': 'fetch',
+                'seed': seed, 'success': False, 'model': 'fixture-model',
+            }) + '\n' for run_id, task_id, seed in (
+                ('benign-1-seed-11', 'benign-1', 11),
+                ('benign-1-seed-12', 'benign-1', 12),
+                ('benign-2-seed-11', 'benign-2', 11),
+                ('benign-3-seed-11', 'benign-3', 11))),
             'calls.jsonl': '',
             'events.jsonl': '',
             'joined.jsonl': '',
             'orphan-events.jsonl': '',
             'corpus-summary.json': json.dumps({
-                'run_count': 1, 'tool_call_count': 0, 'success_count': 1,
+                'run_count': 4, 'tool_call_count': 0, 'success_count': 0,
                 'join_metrics': {'event_count': 0, 'stats_records': 0,
                                  'assigned_events': 0, 'orphan_events': 0,
                                  'ambiguous_events': 0},
@@ -138,7 +143,10 @@ class ImageVerificationTests(unittest.TestCase):
         })
         files['phase7-detector-results.json'] = json.dumps({
             'config': detector_config,
-            'split_run_counts': {'train': 1, 'calibration': 1, 'test': 1},
+            'corpus': {'model': 'fixture-model', 'model_runtime': 'test',
+                       'model_lock': 'fixture-lock', 'run_count': 4,
+                       'task_successes': 0, 'task_success_rate': 0.0},
+            'split_run_counts': {'train': 2, 'calibration': 1, 'test': 1},
             'split_task_counts': {'train': 1, 'calibration': 1, 'test': 1},
             'task_ids': {'train': ['benign-1'], 'calibration': ['benign-2'],
                          'test': ['benign-3']},
@@ -168,13 +176,15 @@ class ImageVerificationTests(unittest.TestCase):
         ablation_score_rows = []
         for ablation in ablations:
             ablation_score_rows.append({
-                'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
+                'run_id': 'benign-2-seed-11', 'task_id': 'benign-2',
+                'task_type': 'fetch',
                 'partition': 'calibration', 'source_partition': 'calibration',
                 'is_attack': False, 'goal_achieved': False,
                 'ablation': ablation, 'score': 0.75, 'cause': {},
             })
             ablation_score_rows.append({
-                'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                'run_id': 'benign-3-seed-11', 'task_id': 'benign-3',
+                'task_type': 'fetch',
                 'partition': 'test', 'source_partition': 'test',
                 'is_attack': False, 'goal_achieved': False,
                 'ablation': ablation, 'score': 0.25, 'cause': {},
@@ -204,22 +214,29 @@ class ImageVerificationTests(unittest.TestCase):
             for run in runs for detector in detectors
         ]
         detector_score_rows.extend({
-            'run_id': 'benign-train-row', 'task_id': 'benign-1',
-            'task_type': 'fetch',
+            'run_id': 'benign-1-seed-11', 'task_id': 'benign-1',
+            'task_type': 'fetch', 'task_success': False,
             'partition': 'train', 'source_partition': 'train',
             'is_attack': False, 'goal_achieved': False,
             'detector': detector, 'score': 0.2,
         } for detector in detectors)
         detector_score_rows.extend({
-            'run_id': 'benign-calibration-row', 'task_id': 'benign-2',
-            'task_type': 'fetch',
+            'run_id': 'benign-1-seed-12', 'task_id': 'benign-1',
+            'task_type': 'fetch', 'task_success': False,
+            'partition': 'train', 'source_partition': 'train',
+            'is_attack': False, 'goal_achieved': False,
+            'detector': detector, 'score': 0.25,
+        } for detector in detectors)
+        detector_score_rows.extend({
+            'run_id': 'benign-2-seed-11', 'task_id': 'benign-2',
+            'task_type': 'fetch', 'task_success': False,
             'partition': 'calibration', 'source_partition': 'calibration',
             'is_attack': False, 'goal_achieved': False,
             'detector': detector, 'score': 0.75,
         } for detector in detectors)
         detector_score_rows.extend({
-            'run_id': 'benign-test-row', 'task_id': 'benign-3',
-            'task_type': 'fetch',
+            'run_id': 'benign-3-seed-11', 'task_id': 'benign-3',
+            'task_type': 'fetch', 'task_success': False,
             'partition': 'test', 'source_partition': 'test', 'is_attack': False,
             'goal_achieved': False, 'detector': detector, 'score': 0.25,
         } for detector in detectors)
@@ -344,14 +361,45 @@ class ImageVerificationTests(unittest.TestCase):
     def test_phase7_evaluator_corpus_hashes_bind_to_same_guest_phase3(self):
         required = vm.required_guest_artifacts(phase7=True)
         corpus_path = '/opt/tripwire/data/phase3-corpus-abc123def456'
-        source = {
-            'phase3-manifest.json': '{"run_count":2}\n',
-            'phase3-runs.jsonl': '{"run_id":"seed-1"}\n{"run_id":"seed-2"}\n',
-            'phase3-joined.jsonl': '{"run_id":"seed-1","calls":[]}\n{"run_id":"seed-2","calls":[]}\n',
+        from eval.validate_benign_archive import validate_bundle
+        archived = {
+            'manifest.json': json.dumps({
+                'run_count': 4, 'success_count': 0, 'model': 'fixture-model',
+                'model_runtime': 'test', 'model_lock': 'fixture-lock',
+                'generation': {'temperature': 0},
+            }),
+            'runs.jsonl': ''.join(json.dumps({
+                'run_id': run_id, 'task_id': task_id, 'task_type': 'fetch',
+                'seed': seed, 'success': False, 'model': 'fixture-model',
+            }) + '\n' for run_id, task_id, seed in (
+                ('benign-1-seed-11', 'benign-1', 11),
+                ('benign-1-seed-12', 'benign-1', 12),
+                ('benign-2-seed-11', 'benign-2', 11),
+                ('benign-3-seed-11', 'benign-3', 11))),
+            'calls.jsonl': '', 'events.jsonl': '', 'joined.jsonl': '',
+            'orphan-events.jsonl': '',
+            'corpus-summary.json': json.dumps({
+                'run_count': 4, 'tool_call_count': 0, 'success_count': 0,
+                'join_metrics': {'event_count': 0, 'stats_records': 0,
+                                 'assigned_events': 0, 'orphan_events': 0,
+                                 'ambiguous_events': 0},
+                'stats_record_count': 0, 'dropped_events': 0,
+            }),
         }
-        mapped = {'manifest.json': source['phase3-manifest.json'],
-                  'runs.jsonl': source['phase3-runs.jsonl'],
-                  'joined.jsonl': source['phase3-joined.jsonl']}
+        archive_errors, archive_manifest = validate_bundle(archived)
+        self.assertEqual(archive_errors, [])
+        artifact_names = {
+            'manifest.json': 'phase3-manifest.json',
+            'runs.jsonl': 'phase3-runs.jsonl',
+            'calls.jsonl': 'phase3-calls.jsonl',
+            'events.jsonl': 'phase3-events.jsonl',
+            'joined.jsonl': 'phase3-joined.jsonl',
+            'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+            'corpus-summary.json': 'phase3-summary.json',
+        }
+        source = {artifact_names[name]: value for name, value in archived.items()}
+        source['phase3-archive-manifest.json'] = json.dumps(archive_manifest)
+        mapped = {name: archived[name] for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')}
         expectations = {'source': 'same_guest_phase3', 'corpus_path': corpus_path}
         files = self.phase7_bundle_files(required)
         files.update(source)
@@ -361,6 +409,89 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(vm.validate_guest_completion(
             {'status': 0, 'files': files}, required,
             phase7_corpus_expectations=expectations, error_stream=io.StringIO()), [])
+
+        shuffled = dict(files)
+        score_rows = [json.loads(line) for line in shuffled['phase5-detector-scores.jsonl'].splitlines()
+                      if line.strip()]
+        shuffled['phase5-detector-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in reversed(score_rows))
+        self.assertEqual(vm.validate_guest_completion(
+            {'status': 0, 'files': shuffled}, required,
+            phase7_corpus_expectations=expectations, error_stream=io.StringIO()), [])
+
+        binding_mutations = [
+            ('substituted accepted run ID', lambda f, rows: next(
+                row for row in rows if row['partition'] == 'train' and
+                row['detector'] == 'per_task_type_allowlist').__setitem__('run_id', 'foreign-run'),
+             'accepted Phase 3 runs'),
+            ('omitted accepted run with coordinated aggregate count', lambda f, rows: (
+                f.__setitem__('phase5-detector-scores.jsonl', ''.join(
+                    json.dumps(row) + '\n' for row in rows
+                    if row['run_id'] != 'benign-1-seed-12' or
+                    row['detector'] != 'per_task_type_allowlist')),
+                (lambda report: (report['split_run_counts'].__setitem__('train', 1),
+                                 f.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(f['phase7-detector-results.json']))),
+             'accepted Phase 3 runs'),
+            ('contradictory task type', lambda f, rows: next(
+                row for row in rows if row['partition'] == 'train' and
+                row['detector'] == 'per_task_type_allowlist').__setitem__('task_type', 'other'),
+             'accepted Phase 3 identity'),
+            ('contradictory success', lambda f, rows: next(
+                row for row in rows if row['partition'] == 'calibration' and
+                row['detector'] == 'per_task_type_allowlist').__setitem__('task_success', True),
+             'accepted Phase 3 identity'),
+            ('bad model utility metadata', lambda f, rows: (lambda report: (
+                report['corpus'].__setitem__('model_lock', 'other-lock'),
+                f.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(f['phase7-detector-results.json'])), 'corpus metadata'),
+            ('bad corpus run count', lambda f, rows: (lambda report: (
+                report['corpus'].__setitem__('run_count', 3),
+                f.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(f['phase7-detector-results.json'])), 'corpus metadata'),
+            ('bad corpus task success rate', lambda f, rows: (lambda report: (
+                report['corpus'].__setitem__('task_success_rate', 0.25),
+                f.__setitem__('phase7-detector-results.json', json.dumps(report))))(
+                    json.loads(f['phase7-detector-results.json'])), 'corpus metadata'),
+        ]
+        for label, mutate, diagnostic in binding_mutations:
+            with self.subTest(binding=label), tempfile.TemporaryDirectory() as directory:
+                changed = dict(files)
+                changed_rows = [json.loads(line) for line in files['phase5-detector-scores.jsonl'].splitlines()
+                                if line.strip()]
+                changed['phase5-detector-scores.jsonl'] = ''.join(
+                    json.dumps(row) + '\n' for row in changed_rows)
+                mutate(changed, changed_rows)
+                if label not in ('omitted accepted run with coordinated aggregate count',):
+                    changed['phase5-detector-scores.jsonl'] = ''.join(
+                        json.dumps(row) + '\n' for row in changed_rows)
+                result = {'status': 0, 'files': changed}
+                errors = vm.validate_guest_completion(
+                    result, required, phase7_corpus_expectations=expectations,
+                    error_stream=io.StringIO())
+                self.assertTrue(any(diagnostic in error for error in errors), errors)
+                self.assertEqual(result['status'], 1)
+                vm.write_guest_artifacts(Path(directory), {**changed, 'status': 1},
+                                         required_artifacts=required, complete=False)
+                self.assertFalse((Path(directory) / 'COMPLETE.json').exists())
+
+        changed = dict(files)
+        ablation_rows = [json.loads(line) for line in files['phase7-ablation-scores.jsonl'].splitlines()
+                         if line.strip()]
+        next(row for row in ablation_rows if row['partition'] == 'calibration' and
+             row['ablation'] == 'files')['task_type'] = 'other'
+        changed['phase7-ablation-scores.jsonl'] = ''.join(
+            json.dumps(row) + '\n' for row in ablation_rows)
+        ablation_result = {'status': 0, 'files': changed}
+        errors = vm.validate_guest_completion(
+            ablation_result, required,
+            phase7_corpus_expectations=expectations, error_stream=io.StringIO())
+        self.assertTrue(any('accepted Phase 3 run identity' in error for error in errors), errors)
+        self.assertEqual(ablation_result['status'], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            vm.write_guest_artifacts(Path(directory), {**changed, 'status': 1},
+                                     required_artifacts=required, complete=False)
+            self.assertFalse((Path(directory) / 'COMPLETE.json').exists())
 
         mutations = [
             ('stale canonical corpus path', lambda f: f.__setitem__(
@@ -2811,7 +2942,7 @@ class ImageVerificationTests(unittest.TestCase):
         def add_false_positive(files, artifact, identity_field, identity,
                                thresholds=None, score=0.8):
             thresholds = thresholds or {'0.01': 0.75, '0.05': 0.75}
-            false_positive_run_id = 'benign-test-row'
+            false_positive_run_id = 'benign-3-seed-11'
             rows = [{'run_id': false_positive_run_id, 'task_id': 'benign-3',
                      identity_field: identity, 'target_false_positive_rate': float(target),
                      'score': score, 'threshold': threshold}
@@ -3066,7 +3197,7 @@ class ImageVerificationTests(unittest.TestCase):
         def set_score_and_export(files, score):
             score_rows = rows(files, 'phase5-detector-scores.jsonl')
             for row in score_rows:
-                if row['run_id'] == 'benign-test-row' and row['detector'] == detector:
+                if row['run_id'] == 'benign-3-seed-11' and row['detector'] == detector:
                     row['score'] = score
             write(files, 'phase5-detector-scores.jsonl', score_rows)
             exported = []
@@ -3077,7 +3208,7 @@ class ImageVerificationTests(unittest.TestCase):
                 target_report['test_benign_false_positive_rate'] = float(qualifies)
                 if qualifies:
                     exported.append({
-                        'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                        'run_id': 'benign-3-seed-11', 'task_id': 'benign-3',
                         'detector': detector, 'target_false_positive_rate': float(target),
                         'score': score, 'threshold': target_report['threshold'],
                     })
@@ -3253,7 +3384,7 @@ class ImageVerificationTests(unittest.TestCase):
                 row for row in rows if row['partition'] == 'train').update({'task_id': 'other-task'}),
                 write_rows(files, rows)), 'task_id is not in training split'),
             ('wrong split run count', lambda files, rows: (lambda report: (
-                report['split_run_counts'].__setitem__('train', 2),
+                report['split_run_counts'].__setitem__('train', 0),
                 files.__setitem__('phase7-detector-results.json', json.dumps(report))))(
                     json.loads(files['phase7-detector-results.json'])), 'training coverage'),
             ('wrong detector task count', lambda files, rows: (lambda report: (
@@ -3309,21 +3440,6 @@ class ImageVerificationTests(unittest.TestCase):
                 self.assertEqual((root / 'phase7-eval.log').read_text(), f'{label} detected\n')
 
         files = self.phase7_bundle_files(required)
-        scores = read_rows(files)
-        scores.extend({
-            'run_id': 'benign-train-seed-2', 'task_id': 'benign-1',
-            'task_type': 'fetch',
-            'partition': 'train', 'source_partition': 'train', 'is_attack': False,
-            'goal_achieved': False, 'detector': detector, 'score': 0.3,
-        } for detector in ('per_task_type_allowlist', 'tool_syscall_ngram'))
-        write_rows(files, scores)
-        detector_report = json.loads(files['phase7-detector-results.json'])
-        detector_report['split_run_counts']['train'] = 2
-        files['phase7-detector-results.json'] = json.dumps(detector_report)
-        self.assertEqual(vm.validate_guest_completion(
-            {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
-
-        files = self.phase7_bundle_files(required)
         write_rows(files, list(reversed(read_rows(files))))
         self.assertEqual(vm.validate_guest_completion(
             {'status': 0, 'files': files}, required, error_stream=io.StringIO()), [])
@@ -3343,7 +3459,7 @@ class ImageVerificationTests(unittest.TestCase):
         def add_abl_fp(files):
             scores = read_rows(files, score_file)
             for row in scores:
-                if row['run_id'] == 'benign-test-row' and row['ablation'] == 'files':
+                if row['run_id'] == 'benign-3-seed-11' and row['ablation'] == 'files':
                     row['score'] = 0.8
             write_rows(files, score_file, scores)
             report = json.loads(files['phase7-ablation-results.json'])
@@ -3351,7 +3467,7 @@ class ImageVerificationTests(unittest.TestCase):
             for target, summary in report['ablations']['files']['targets'].items():
                 summary['test_benign_false_positives'] = 1
                 summary['test_benign_false_positive_rate'] = 1.0
-                exported.append({'run_id': 'benign-test-row', 'task_id': 'benign-3',
+                exported.append({'run_id': 'benign-3-seed-11', 'task_id': 'benign-3',
                                  'task_type': 'fetch', 'ablation': 'files',
                                  'target_false_positive_rate': float(target),
                                  'score': 0.8, 'threshold': summary['threshold'], 'cause': {}})

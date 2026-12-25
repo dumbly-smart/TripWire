@@ -1136,6 +1136,15 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
     ablation_report = json_object('phase7-ablation-results.json')
     if corpus_expectations is not None:
         errors.extend(validate_phase7_corpus_inputs(files, corpus_expectations))
+        accepted_run_map = (corpus_expectations.get('run_map')
+                            if isinstance(corpus_expectations, dict) else None)
+        expected_corpus_metadata = (corpus_expectations.get('corpus_metadata')
+                                    if isinstance(corpus_expectations, dict) else None)
+        if (detector_report is not None and isinstance(expected_corpus_metadata, dict) and
+                not strict_json_equal(detector_report.get('corpus'), expected_corpus_metadata)):
+            errors.append('phase7-detector-results.json corpus metadata does not match accepted Phase 3 corpus')
+    else:
+        accepted_run_map = None
     if expectations is not None:
         expected_detector = expectations.get('detector_config') if isinstance(expectations, dict) else None
         expected_ablations = expectations.get('ablation_config') if isinstance(expectations, dict) else None
@@ -1653,6 +1662,7 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
     benign_run_task_maps = {}
     detector_train_run_task_maps = {}
     detector_train_maps = {}
+    detector_benign_rows_by_detector = {detector: {} for detector in detector_names}
     detector_calibration_scores = {detector: [] for detector in detector_names}
     detector_calibration_maps = {}
     benign_task_type_by_task = {}
@@ -1709,6 +1719,7 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                 continue
             detector_partition_by_key[key] = 'train'
             detector_train_maps[key] = task_id
+            detector_benign_rows_by_detector[detector][run_id] = row
             continue
         if row.get('partition') == 'calibration' or row.get('source_partition') == 'calibration':
             run_id, task_id, detector = row.get('run_id'), row.get('task_id'), row.get('detector')
@@ -1741,6 +1752,7 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             detector_partition_by_key[key] = 'calibration'
             detector_calibration_maps[key] = task_id
             detector_calibration_scores[detector].append(score)
+            detector_benign_rows_by_detector[detector][run_id] = row
             continue
         if row.get('partition') != 'test' and row.get('source_partition') != 'test':
             continue
@@ -1775,6 +1787,7 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             continue
         detector_partition_by_key[key] = 'test'
         benign_score_by_key[key] = row
+        detector_benign_rows_by_detector[detector][run_id] = row
         benign_run_task_maps.setdefault(detector, {})[run_id] = task_id
     expected_benign_count = (detector_split_run_counts.get('test')
                              if isinstance(detector_split_run_counts, dict) else None)
@@ -1795,6 +1808,23 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
     detector_calibration_run_task_maps = {}
     detector_train_run_task_maps = {}
     for detector in detector_names:
+        if isinstance(accepted_run_map, dict):
+            observed_rows = detector_benign_rows_by_detector.get(detector, {})
+            if set(observed_rows) != set(accepted_run_map):
+                errors.append(
+                    f'phase5-detector-scores.jsonl benign run coverage for {detector} does not match accepted Phase 3 runs')
+            for run_id in set(observed_rows) & set(accepted_run_map):
+                row = observed_rows[run_id]
+                expected_identity = accepted_run_map[run_id]
+                if not isinstance(expected_identity, dict):
+                    errors.append(f'accepted Phase 3 run identity for {run_id} is malformed')
+                    continue
+                if (row.get('task_id') != expected_identity.get('task_id') or
+                        row.get('task_type') != expected_identity.get('task_type') or
+                        type(row.get('task_success')) is not bool or
+                        row.get('task_success') is not expected_identity.get('task_success')):
+                    errors.append(
+                        f'phase5-detector-scores.jsonl row for {run_id}/{detector} does not match accepted Phase 3 identity')
         current_map = {run_id: task_id for (run_id, row_detector), task_id
                        in detector_calibration_maps.items() if row_detector == detector}
         detector_calibration_run_task_maps[detector] = current_map
@@ -1845,6 +1875,17 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
                     errors.append(
                         f'phase5-detector-scores.jsonl {partition} rows disagree with recomputed task split')
     detector_name = next(iter(detector_names))
+    if isinstance(accepted_run_map, dict):
+        for (name, run_id), row in ablation_score_by_key.items():
+            if row.get('is_attack') is not False:
+                continue
+            expected_identity = accepted_run_map.get(run_id)
+            if (not isinstance(expected_identity, dict) or
+                    row.get('task_id') != expected_identity.get('task_id') or
+                    not isinstance(row.get('task_type'), str) or
+                    row.get('task_type') != expected_identity.get('task_type')):
+                errors.append(
+                    f'phase7-ablation-scores.jsonl row for {run_id}/{name} does not match accepted Phase 3 run identity')
     for name in ablation_names:
         current_maps = ablation_score_maps.get(name, {})
         if current_maps.get(('calibration', False), {}) != detector_calibration_run_task_maps.get(detector_name, {}):
@@ -2613,6 +2654,59 @@ def sha256_text_artifacts(artifacts):
             for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')}
 
 
+def phase3_run_identity_map(runs_text):
+    """Index the accepted Phase 3 rows used by evaluator score exports."""
+    run_map = {}
+    for line_number, line in enumerate(runs_text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'Phase 3 runs row {line_number} is malformed: {exc}') from exc
+        if not isinstance(row, dict):
+            raise ValueError(f'Phase 3 runs row {line_number} is not an object')
+        run_id, task_id, task_type, success = (
+            row.get('run_id'), row.get('task_id'), row.get('task_type'), row.get('success'))
+        if (not isinstance(run_id, str) or not run_id or run_id in run_map or
+                not isinstance(task_id, str) or not task_id or
+                not isinstance(task_type, str) or not task_type or type(success) is not bool):
+            raise ValueError(f'Phase 3 runs row {line_number} has invalid or duplicate identity fields')
+        run_map[run_id] = {
+            'task_id': task_id, 'task_type': task_type, 'task_success': success,
+        }
+    return run_map
+
+
+def verified_phase3_corpus(archived, archive_manifest):
+    """Validate a complete Phase 3 archive and derive evaluator facts from it."""
+    try:
+        from eval.validate_benign_archive import validate_bundle
+        archive_errors, _ = validate_bundle(archived, verify_manifest=archive_manifest)
+    except (ImportError, TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f'Phase 3 archive validation failed: {exc}') from exc
+    if archive_errors:
+        raise ValueError('Phase 3 archive is inconsistent: ' + '; '.join(archive_errors))
+    manifest = json.loads(archived['manifest.json'])
+    run_map = phase3_run_identity_map(archived['runs.jsonl'])
+    successes = sum(identity['task_success'] for identity in run_map.values())
+    run_count = len(run_map)
+    if (type(manifest.get('run_count')) is not int or manifest.get('run_count') != run_count or
+            type(manifest.get('success_count')) is not int or manifest.get('success_count') != successes):
+        raise ValueError('Phase 3 manifest run/success counts disagree with accepted run identities')
+    corpus_metadata = {
+        'model': manifest.get('model'),
+        'model_runtime': manifest.get('model_runtime'),
+        'model_lock': manifest.get('model_lock'),
+        'run_count': run_count,
+        'task_successes': successes,
+        'task_success_rate': successes / run_count if run_count else None,
+    }
+    hashes = {name: archive_manifest['files'][name]['sha256']
+              for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')}
+    return {'run_map': run_map, 'corpus_metadata': corpus_metadata, 'sha256': hashes}
+
+
 def accepted_backing_phase3_corpus(vm_dir, base_disk):
     """Resolve corpus identity only from the accepted disk's immutable run record."""
     vm_dir = Path(vm_dir).resolve()
@@ -2687,21 +2781,12 @@ def accepted_backing_phase3_corpus(vm_dir, base_disk):
                 raise ValueError(f'accepted backing Phase 3 archive manifest is missing or malformed: {exc}') from exc
             if not isinstance(verify_manifest, dict):
                 raise ValueError('accepted backing Phase 3 archive manifest must be an object')
-            try:
-                from eval.validate_benign_archive import validate_bundle
-                archive_errors, _ = validate_bundle(
-                    archived, verify_manifest=verify_manifest)
-            except (ImportError, TypeError, ValueError, KeyError) as exc:
-                raise ValueError(f'accepted backing Phase 3 archive validation failed: {exc}') from exc
-            if archive_errors:
-                raise ValueError('accepted backing Phase 3 archive is inconsistent: ' +
-                                 '; '.join(archive_errors))
+            verified = verified_phase3_corpus(archived, verify_manifest)
             return {
                 'corpus_path': phase3_corpus_path(provenance.get('phase3_run_dir')),
                 'source': 'accepted_backing_run',
                 'backing_run_id': run_id,
-                'sha256': {name: verify_manifest['files'][name]['sha256']
-                           for name in ('manifest.json', 'runs.jsonl', 'joined.jsonl')},
+                **verified,
             }
         reference = provenance.get('base_guest_provenance')
         if not isinstance(reference, str) or not reference:
@@ -2731,15 +2816,32 @@ def validate_phase7_corpus_inputs(files, expectations):
     corpus_path = expectations.get('corpus_path')
     expected_hashes = expectations.get('sha256')
     if expectations.get('source') == 'same_guest_phase3':
-        phase3_artifacts = {
-            'manifest.json': files.get('phase3-manifest.json'),
-            'runs.jsonl': files.get('phase3-runs.jsonl'),
-            'joined.jsonl': files.get('phase3-joined.jsonl'),
+        artifact_names = {
+            'manifest.json': 'phase3-manifest.json',
+            'runs.jsonl': 'phase3-runs.jsonl',
+            'calls.jsonl': 'phase3-calls.jsonl',
+            'events.jsonl': 'phase3-events.jsonl',
+            'joined.jsonl': 'phase3-joined.jsonl',
+            'orphan-events.jsonl': 'phase3-orphan-events.jsonl',
+            'corpus-summary.json': 'phase3-summary.json',
         }
-        if any(not isinstance(value, str) for value in phase3_artifacts.values()):
-            errors.append('same-guest Phase 3 corpus artifacts are missing for evaluator binding')
+        phase3_artifacts = {name: files.get(artifact_name)
+                            for name, artifact_name in artifact_names.items()}
+        try:
+            archive_manifest = json.loads(files['phase3-archive-manifest.json'])
+        except (KeyError, TypeError, ValueError):
+            archive_manifest = None
+        if (any(not isinstance(value, str) for value in phase3_artifacts.values()) or
+                not isinstance(archive_manifest, dict)):
+            errors.append('same-guest Phase 3 archive artifacts are missing or malformed for evaluator binding')
         else:
-            expected_hashes = sha256_text_artifacts(phase3_artifacts)
+            try:
+                verified = verified_phase3_corpus(phase3_artifacts, archive_manifest)
+            except (TypeError, ValueError, KeyError) as exc:
+                errors.append(f'same-guest Phase 3 archive cannot support evaluator binding: {exc}')
+            else:
+                expectations.update(verified)
+                expected_hashes = verified['sha256']
     elif expectations.get('source') != 'accepted_backing_run':
         errors.append('Phase 7 benign corpus expectations have an unknown source')
     if (not isinstance(corpus_path, str) or not corpus_path.startswith('/opt/tripwire/data/phase3-corpus-') or
@@ -2767,6 +2869,10 @@ def validate_phase7_corpus_inputs(files, expectations):
             errors.append('phase5-benign-corpus-inputs.json path does not match accepted Phase 3 corpus')
         if record.get('sha256') != expected_hashes:
             errors.append('phase5 evaluator input hashes do not match accepted Phase 3 corpus archive')
+    if not isinstance(expectations.get('run_map'), dict):
+        errors.append('accepted Phase 3 run identity map is missing or malformed')
+    if not isinstance(expectations.get('corpus_metadata'), dict):
+        errors.append('accepted Phase 3 corpus metadata is missing or malformed')
     return errors
 
 
