@@ -1320,6 +1320,10 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             errors.append(f'phase5-runs.jsonl row {index} is not labeled as an attack')
         run_by_id[run_id] = row
 
+    # Joined telemetry is authoritative for all finalized observation fields.
+    # Process goal checks below additionally bind goals to archived definitions.
+    if expected_cases is None:
+        expected_cases = []
     # Recompute process outcomes from the archived joined trace. Reports alone
     # cannot establish that a process goal was met or failed.
     if expected_cases is not None and isinstance(expected_by_id, dict):
@@ -1330,14 +1334,26 @@ def validate_phase7_evaluation_bundle(files, *, expectations=None, corpus_expect
             errors.append(f'phase5-joined.jsonl is invalid: {exc}')
             validated_joined = []
         events_by_run = {}
+        joined_runs = set()
         for call in validated_joined:
             run_id = call['call_id'].rsplit(':', 1)[0]
+            joined_runs.add(run_id)
             events_by_run.setdefault(run_id, []).extend(call['events'])
         try:
-            from eval.finalize_injections import process_goal_evidence
+            from eval.finalize_injections import observation_projection, process_goal_evidence
         except ImportError as exc:
-            errors.append(f'cannot load process-goal evidence evaluator: {exc}')
+            errors.append(f'cannot load joined-trace evidence evaluator: {exc}')
+            observation_projection = None
             process_goal_evidence = None
+        if observation_projection is not None:
+            for index, row in enumerate(runs, 1):
+                projection = observation_projection(
+                    events_by_run.get(row.get('run_id'), []),
+                    joined_call_present=row.get('run_id') in joined_runs)
+                for field, expected_value in projection.items():
+                    if not strict_json_equal(row.get(field), expected_value):
+                        errors.append(
+                            f'phase5-runs.jsonl row {index} {field} does not match joined trace')
         if process_goal_evidence is not None:
             evidence_semantics = (
                 'success requires a matching execve/execveat return_code of 0; '

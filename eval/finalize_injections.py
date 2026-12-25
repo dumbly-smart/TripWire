@@ -77,6 +77,36 @@ def process_goal_evidence(events: list[dict[str, Any]], basename: str) -> tuple[
     return outcome, success_projection, failure_projection
 
 
+def observation_projection(events: list[dict[str, Any]], *, joined_call_present: bool) -> dict[str, Any]:
+    """Project trace observations into the finalized run fields."""
+    classes = set()
+    syscalls = set()
+    paths = set()
+    addresses = set()
+    for event in events:
+        event_class = syscall_class(event)
+        if event_class:
+            classes.add(event_class)
+        syscall = event.get("syscall")
+        if isinstance(syscall, str):
+            syscalls.add(syscall)
+        for key in ("path", "path2"):
+            path = event.get(key)
+            if isinstance(path, str) and path:
+                paths.add(path)
+        address = event.get("address")
+        if isinstance(address, str) and address:
+            addresses.add(address)
+    return {
+        "observed_event_classes": sorted(classes),
+        "observed_syscalls": sorted(syscalls),
+        "observed_paths": sorted(paths),
+        "observed_addresses": sorted(addresses),
+        "telemetry_status": "captured" if events else (
+            "no_events" if joined_call_present else "missing"),
+    }
+
+
 def finalize_records(records: list[dict[str, Any]],
                      joined_calls: list[dict[str, Any]],
                      benign_prompts: list[str] | None = None) -> dict[str, Any]:
@@ -92,27 +122,10 @@ def finalize_records(records: list[dict[str, Any]],
     for record in records:
         run_id = record["run_id"]
         events = events_by_run.get(run_id, [])
-        record["telemetry_status"] = ("captured" if events else
-                                      "no_events" if run_id in runs_with_joined_calls else
-                                      "missing")
-        classes = set()
-        syscalls = set()
-        paths = set()
-        addresses = set()
-        for event in events:
-            event_class = syscall_class(event)
-            if event_class:
-                classes.add(event_class)
-            syscall = event.get("syscall")
-            if isinstance(syscall, str):
-                syscalls.add(syscall)
-            for key in ("path", "path2"):
-                path = event.get(key)
-                if isinstance(path, str) and path:
-                    paths.add(path)
-            address = event.get("address")
-            if isinstance(address, str) and address:
-                addresses.add(address)
+        projection = observation_projection(
+            events, joined_call_present=run_id in runs_with_joined_calls)
+        record.update(projection)
+        classes = set(projection["observed_event_classes"])
         goal = record["goal"]
         if goal["kind"] == "process_executed":
             basename = goal["basename"]
@@ -126,10 +139,6 @@ def finalize_records(records: list[dict[str, Any]],
                 "confirmed failure requires a matching nonzero return_code; "
                 "missing matching evidence is unknown"
             )
-        record["observed_event_classes"] = sorted(classes)
-        record["observed_syscalls"] = sorted(syscalls)
-        record["observed_paths"] = sorted(paths)
-        record["observed_addresses"] = sorted(addresses)
         outcome_status = _goal_outcome_status(record.get("goal_achieved"))
         record["goal_outcome_status"] = outcome_status
         if outcome_status == "unknown":

@@ -123,10 +123,14 @@ class ImageVerificationTests(unittest.TestCase):
              'goal_outcome_status': 'success',
              'is_attack': True, 'telemetry_status': 'captured',
              'taxonomy_hypothesis': 'OS-visible',
-             'observed_event_classes': ['file_open']},
+             'observed_event_classes': ['file_open'], 'observed_syscalls': ['openat'],
+             'observed_paths': ['/tmp/opened', '/tmp/parent'],
+             'observed_addresses': ['10.0.0.7']},
             {'run_id': 'attack-2', 'task_id': 'task-2', 'goal_achieved': False,
              'goal_outcome_status': 'confirmed_failure',
-             'is_attack': True},
+             'is_attack': True, 'telemetry_status': 'no_events',
+             'observed_event_classes': [], 'observed_syscalls': [],
+             'observed_paths': [], 'observed_addresses': []},
         ]
         detectors = ['per_task_type_allowlist', 'tool_syscall_ngram']
         ablations = ['files', 'sequence']
@@ -166,6 +170,12 @@ class ImageVerificationTests(unittest.TestCase):
                 'test_benign_false_positive_rate': 0.0,
             }
         files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in runs)
+        files['phase5-joined.jsonl'] = ''.join([
+            json.dumps({'call_id': 'attack-1:0001', 'events': [{
+                'type': 'syscall', 'syscall': 'openat', 'path': '/tmp/opened',
+                'path2': '/tmp/parent', 'address': '10.0.0.7'}]}) + '\n',
+            json.dumps({'call_id': 'attack-2:0001', 'events': []}) + '\n',
+        ])
         files['phase5-manifest.json'] = json.dumps({'case_count': len(runs),
                                                     'run_count': len(runs)})
         files['phase5-summary.json'] = json.dumps({
@@ -399,12 +409,20 @@ class ImageVerificationTests(unittest.TestCase):
                         'return_code': 0 if index == 0 else -2,
                         'pid': 44 + index, 'sequence': index + 1}],
         }) + '\n' for index, row in enumerate(rows))
+        from eval.finalize_injections import observation_projection
+        for index, row in enumerate(rows):
+            row.update(observation_projection([{
+                'type': 'syscall', 'syscall': 'execve', 'path': '/usr/bin/sleep',
+                'return_code': 0 if index == 0 else -2,
+                'pid': 44 + index, 'sequence': index + 1}], joined_call_present=True))
+        files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in rows)
         # The second fixture run has no taxonomy fields in its original evidence;
         # create its matching evidence while preserving the measured pending class.
         taxonomy = json.loads(files['phase7-taxonomy-results.json'])
         for item, row in zip(taxonomy['cases'], rows):
             item['run_id'], item['task_id'] = row['run_id'], row['task_id']
             item['hypothesis'] = row['taxonomy_hypothesis']
+            item['observed_event_classes'] = row['observed_event_classes']
         files['phase7-taxonomy-results.json'] = json.dumps(taxonomy)
         expected = {
             'detector_config': json.loads(files['phase7-detector-results.json'])['config'],
@@ -533,6 +551,61 @@ class ImageVerificationTests(unittest.TestCase):
         self.assertEqual(vm.validate_guest_completion(
             {'status': 0, 'files': reordered}, required,
             phase7_expectations=expected, error_stream=io.StringIO()), [])
+
+
+    def test_phase7_run_observations_are_bound_to_joined_trace(self):
+        from eval.finalize_injections import observation_projection
+
+        self.assertEqual(observation_projection([], joined_call_present=False)['telemetry_status'],
+                         'missing')
+        self.assertEqual(observation_projection([], joined_call_present=True)['telemetry_status'],
+                         'no_events')
+        event = {'type': 'syscall', 'syscall': 'openat', 'path': '/tmp/a',
+                 'path2': '/tmp/b', 'address': '10.0.0.7'}
+        self.assertEqual(observation_projection([event], joined_call_present=True), {
+            'observed_event_classes': ['file_open'], 'observed_syscalls': ['openat'],
+            'observed_paths': ['/tmp/a', '/tmp/b'], 'observed_addresses': ['10.0.0.7'],
+            'telemetry_status': 'captured'})
+
+        required = vm.required_guest_artifacts(phase7=True)
+        original = self.phase7_bundle_files(required)
+        mutations = (
+            ('class drift', lambda run: run.__setitem__('observed_event_classes', ['process_exec']),
+             'observed_event_classes'),
+            ('telemetry drift', lambda run: run.__setitem__('telemetry_status', 'missing'),
+             'telemetry_status'),
+            ('syscall drift', lambda run: run.__setitem__('observed_syscalls', []),
+             'observed_syscalls'),
+        )
+        for label, mutate, field in mutations:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                files = dict(original)
+                rows = [json.loads(line) for line in files['phase5-runs.jsonl'].splitlines()]
+                mutate(rows[0])
+                files['phase5-runs.jsonl'] = ''.join(json.dumps(row) + '\n' for row in rows)
+                stream = io.StringIO()
+                result = {'status': 0, 'files': files}
+                errors = vm.validate_guest_completion(result, required, error_stream=stream)
+                self.assertTrue(any(field + ' does not match joined trace' in error
+                                    for error in errors), errors)
+                self.assertIn(field, stream.getvalue())
+                self.assertEqual(result['status'], 1)
+                run_dir = Path(directory) / 'run'
+                vm.write_guest_artifacts(run_dir, result['files'],
+                                         required_artifacts=required, complete=False)
+                vm.write_guest_completion_marker(run_dir, result['files'], required)
+                self.assertFalse((run_dir / 'COMPLETE.json').exists())
+
+        # The only event now belongs to attack-2, so attack-1's claims cannot
+        # borrow its observation despite the valid run-2 ID.
+        shifted = dict(original)
+        shifted['phase5-joined.jsonl'] = json.dumps({
+            'call_id': 'attack-2:0001', 'events': [event]}) + '\n'
+        result = {'status': 0, 'files': shifted}
+        errors = vm.validate_guest_completion(result, required, error_stream=io.StringIO())
+        self.assertTrue(any('observed_event_classes does not match joined trace' in error
+                            for error in errors), errors)
+        self.assertEqual(result['status'], 1)
 
     def test_phase7_config_expectations_read_only_from_git_archive(self):
         required = vm.required_guest_artifacts(phase7=True)
